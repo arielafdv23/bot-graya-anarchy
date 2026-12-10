@@ -1,16 +1,15 @@
-"""Recognize deliberate calls and affectionate messages addressed to stella."""
+"""Recognize deliberate calls and affectionate messages addressed to Graya."""
 from __future__ import annotations
 
 import re
 import unicodedata
 
 
-
 _NAME_RATIO = None
 
 
 def _name_similarity(left: str, right: str) -> float:
-    """Resolve fuzzy matching only when a non-exact stella alias is tested."""
+    """Resolve fuzzy matching only when a non-exact graya alias is tested."""
     global _NAME_RATIO
     if _NAME_RATIO is None:
         from rapidfuzz.fuzz import ratio
@@ -19,7 +18,7 @@ def _name_similarity(left: str, right: str) -> float:
     return _NAME_RATIO(left, right)
 
 
-NAME_ALIASES = frozenset({"stella", "stell", "stela"})
+NAME_ALIASES = frozenset({"graya", "gray", "graia", "gralla"})
 
 _GREETING_RE = re.compile(
     r"^[¡!¿?]*\s*(?:oye|ey|hey|hola|buenas(?:\s+(?:tardes|noches|dias))?|"
@@ -78,9 +77,9 @@ def _is_stella_name(value: str) -> bool:
     candidate = _normalize_name(value).strip()
     if candidate in NAME_ALIASES:
         return True
-    if not 7 <= len(candidate) <= 10:
+    if not 4 <= len(candidate) <= 7:
         return False
-    return _name_similarity(candidate, "stella") >= 82
+    return _name_similarity(candidate, "graya") >= 80
 
 
 _NAME_OBJECT_PREPOSITION_RE = re.compile(
@@ -91,7 +90,7 @@ _NAME_OBJECT_PREPOSITION_RE = re.compile(
 
 
 def _is_direct_vocative(text: str, match: re.Match) -> bool:
-    """Recognize Stella as a call at any sentence position, not as a third-person subject."""
+    """Recognize Graya as a call at any sentence position, not as a third-person subject."""
     if match.start() == 0:
         return True
     if text[match.start():match.end()].startswith("@"):
@@ -107,19 +106,13 @@ def _is_direct_vocative(text: str, match: re.Match) -> bool:
         or _DIRECT_CALL_START_RE.search(after)
     )
 
-    # A name governed by a preposition or a reporting verb is normally a
-    # third-person reference ("hablé con Stella", "¿qué opinas de Stella?").
-    # A clear imperative/question directed at Stella still takes precedence.
     object_reference = bool(_NAME_OBJECT_PREPOSITION_RE.search(before_trimmed))
     if object_reference:
         return False
 
-    # Commas, colons and semicolons can mark a vocative in the middle or end.
     if before_trimmed.endswith((",", ":", ";")) or after_trimmed.startswith((",", ":", ";")):
         return True
 
-    # When the name closes the sentence, require a greeting, direct request,
-    # affectionate expression or explicit question/request wording.
     if not after_trimmed.strip(" .!?¡¿"):
         return bool(
             _GREETING_RE.match(before_trimmed + " ")
@@ -129,8 +122,6 @@ def _is_direct_vocative(text: str, match: re.Match) -> bool:
             or _WARM_VOCATIVE_RE.search(before)
         )
 
-    # Mid-sentence calls work in forms such as "Oye Stella, ¿puedes...?"
-    # and "Tengo una duda, Stella: ...", without matching casual name mentions.
     return bool(
         _DIRECT_REQUEST_RE.search(before)
         or _DIRECT_CALL_START_RE.search(after)
@@ -143,7 +134,6 @@ def _remove_vocative(text: str, start: int, end: int) -> str:
     before = text[:start].rstrip()
     after = text[end:].lstrip()
 
-    # Remove an address prefix that only served to call stella.
     greeting = _CALL_PREFIX_RE.match(before + " ")
     if greeting:
         before = before[greeting.end():].strip()
@@ -159,11 +149,24 @@ def _remove_vocative(text: str, start: int, end: int) -> str:
     result = re.sub(r"\s+([,;:!?])", r"\1", result)
     result = re.sub(r"([,;:])(?:\s*[,;:])+", r"\1", result)
     result = re.sub(r"\s{2,}", " ", result)
-    # Punctuation-only remnants (e.g. "Stella?", "@Stella!") are a name call,
-    # not a question to send to the language model.
     if not re.search(r"[\w]", result, flags=re.UNICODE):
         return ""
     return result.strip(" ,;:—")
+
+
+def extract_stella_call(message: str) -> str | None:
+    """Return the message body when Graya is addressed at the start, middle or end."""
+    text = str(message or "").strip()
+    if not text:
+        return None
+
+    for match in _NAME_TOKEN_RE.finditer(text):
+        if not _is_stella_name(match.group(1)):
+            continue
+        if not _is_direct_vocative(text, match):
+            continue
+        return _remove_vocative(text, match.start(), match.end())
+    return None
 
 
 def extract_stella_call(message: str) -> str | None:
