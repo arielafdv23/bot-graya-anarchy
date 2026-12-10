@@ -1,0 +1,22 @@
+# Minimum versions verified for Python 3.12 on 2026-11-28.
+# Upper bounds prevent an unreviewed major/minor release from changing runtime behavior.
+# Keep the current FastAPI patch line; its native OTel logs are disabled in main.py
+# until FastAPI updates its legacy logger call for OpenTelemetry API 1.46+.
+fastapi>=0.165.1,<0.166.0
+uvicorn[standard]>=0.54.0,<0.55.0
+httpx>=0.29.0,<0.30.0
+
+# Optional, lazy-loaded voice, TTS and music playback dependencies.
+livekit>=1.3.0,<2.0.0
+av>=19.0.2,<20.0.0
+numpy>=2.5.5,<3.0.0
+edge-tts>=7.3.1,<8.0.0
+
+pydantic-settings>=2.16.3,<3.0.0
+defusedxml>=0.7.1,<1.0.0
+selectolax>=1.0.2,<2.0.0
+trafilatura>=2.4.0,<3.0.0
+pyspellchecker>=0.9.1,<1.0.0
+rapidfuzz>=3.14.6,<4.0.0
+prometheus-client>=0.26.0,<1.0.0
+Pillow>=13.0.0,<14.0.0
