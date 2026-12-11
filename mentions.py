@@ -13,10 +13,9 @@ Orden de identificación del destinatario:
 Si hay ambigüedad (varias personas distintas mencionadas, UID inválido o
 mensaje citado ilegible) se devuelve un estado de error y NO se adivina nada.
 
-Los nombres visibles se limpian de forma estricta (sin marcas combinadas, sin
-símbolos raros) para que la API de Anarchy no rechace el mensaje, y NUNCA
-quedan vacíos: si el nickname era solo decoración se usa un nombre de respaldo
-basado en el UID.
+Los nombres visibles conservan emojis, otros alfabetos y símbolos decorativos;
+solo se eliminan los caracteres de control. Un nombre nunca queda vacío: si el
+nickname no tiene nada visible se usa un respaldo basado en el UID.
 """
 from __future__ import annotations
 
@@ -34,15 +33,6 @@ log = logging.getLogger("graya.mentions")
 # Si quieres negrita y la app la soporta, usa "[B]" y "[/B]".
 BOLD_OPEN = ""
 BOLD_CLOSE = ""
-
-# False = se eliminan emojis/símbolos fuera del plano básico (U+10000+), que
-# algunas APIs rechazan. Ponlo en True si compruebas que Anarchy los acepta.
-ALLOW_EMOJI = False
-
-# False = en los NOMBRES solo se conservan letras latinas, dígitos, espacios y
-# . _ - ' (los nicknames en árabe, chino, etc. pasan al nombre de respaldo).
-# Ponlo en True si compruebas que Anarchy acepta otros alfabetos.
-ALLOW_NON_LATIN_NAMES = False
 
 # Estados de la resolución
 OK = "ok"                  # destinatario identificado sin dudas
@@ -84,22 +74,26 @@ FetchMessage = Callable[[str, str], Awaitable[Optional[dict]]]
 # --------------------------------------------------------------------------- #
 # Utilidades de limpieza
 # --------------------------------------------------------------------------- #
-_INVISIBLE_CODEPOINTS = {
-    0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180E, 0x2800,
-    0x3164, 0xFFA0, 0xFFFC, 0xFFFD,
+# Categorías que SIEMPRE se eliminan: control (Cc, incluye \x00 \r \x0b \x85...),
+# sustitutos sueltos (Cs, rompen el JSON/UTF-8) y separadores de línea/párrafo.
+_REMOVE_CATEGORIES = ("Cc", "Cs", "Zl", "Zp")
+
+# Caracteres que no se ven. NO se eliminan, pero sirven para saber si un nombre
+# tiene algo visible (si no, se usa el nombre de respaldo).
+_NOT_VISIBLE = {
+    0x00AD, 0x034F, 0x061C, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180E,
+    0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x2060, 0x2800, 0x3164,
+    0xFEFF, 0xFFA0,
 }
 
 
 def strip_unprintable(text: Any, *, keep_newlines: bool = False) -> str:
     """
-    Quita caracteres de control, invisibles, marcas diacríticas combinadas
-    (Mn/Mc/Me) y símbolos raros que la API de Anarchy puede rechazar.
-    Normaliza con NFKC: las letras acentuadas normales (á, ñ, ü) se conservan
-    y los nicknames "decorados" con letras matemáticas pasan a letras normales.
+    Elimina SOLO caracteres de control (Cc, \\x00, \\r...), sustitutos sueltos y
+    separadores de línea. Conserva emojis, otros alfabetos y símbolos.
     """
     if not isinstance(text, str):
         return ""
-    text = unicodedata.normalize("NFKC", text)
     out = []
     for ch in text:
         if ch == "\n":
@@ -108,16 +102,7 @@ def strip_unprintable(text: Any, *, keep_newlines: bool = False) -> str:
         if ch in "\r\t":
             out.append(" ")
             continue
-        cp = ord(ch)
-        cat = unicodedata.category(ch)
-        if cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp", "Mn", "Mc", "Me"):
-            continue
-        if cp in _INVISIBLE_CODEPOINTS:
-            continue
-        if cat == "Zs":
-            out.append(" ")
-            continue
-        if not ALLOW_EMOJI and cp > 0xFFFF:
+        if unicodedata.category(ch) in _REMOVE_CATEGORIES:
             continue
         out.append(ch)
     result = "".join(out)
@@ -128,44 +113,62 @@ def strip_unprintable(text: Any, *, keep_newlines: bool = False) -> str:
     return result.strip()
 
 
+def _is_visible(text: str) -> bool:
+    """True si el texto tiene al menos un carácter realmente visible."""
+    for ch in text:
+        if ch.isspace() or ord(ch) in _NOT_VISIBLE:
+            continue
+        if unicodedata.category(ch) in ("Cf", "Mn", "Mc", "Me"):
+            continue
+        return True
+    return False
+
+
+def strict_text(text: Any) -> str:
+    """
+    Versión conservadora de un texto (solo ASCII, letras latinas acentuadas y
+    puntuación básica). Sirve para REINTENTAR un envío si la API rechaza el
+    texto original; no se usa en el camino normal.
+    """
+    text = unicodedata.normalize("NFKC", strip_unprintable(text, keep_newlines=True))
+    out = []
+    for ch in text:
+        if ch in "\n " or (ch.isascii() and ch.isprintable()):
+            out.append(ch)
+        elif "\u00a1" <= ch <= "\u00ff" and ch not in "\u00ad\u00d7\u00f7":
+            out.append(ch)
+        else:
+            base = "".join(
+                c for c in unicodedata.normalize("NFKD", ch)
+                if not unicodedata.category(c).startswith("M")
+            )
+            if base and all(c.isascii() and c.isprintable() for c in base):
+                out.append(base)
+    result = re.sub(r"[ ]{2,}", " ", "".join(out))
+    result = re.sub(r" ?\n ?", "\n", result)
+    return result.strip()
+
+
 def fallback_name(uid: Any) -> str:
     """Nombre de respaldo seguro, basado en los primeros caracteres del UID."""
     raw = re.sub(r"[^0-9a-zA-Z]", "", str(uid or ""))[:4]
     return f"Usuario {raw}" if raw else "Usuario"
 
 
-def _safe_name_char(ch: str) -> str:
-    """Devuelve el carácter permitido para un nombre, su versión sin marcas, o ''."""
-    if ch in " ._-'":
-        return ch
-    if ch.isascii():
-        return ch if ch.isalnum() else ""
-    # Letras latinas acentuadas del bloque Latin-1 (á é ñ ü ø î ...), sin × ni ÷
-    if "\u00c0" <= ch <= "\u00ff" and ch not in "\u00d7\u00f7":
-        return ch
-    # Otras letras latinas con marcas (Ĩ, Ÿ, ...): se reduce a la letra base ASCII
-    base = "".join(
-        c for c in unicodedata.normalize("NFKD", ch) if not unicodedata.category(c).startswith("M")
-    )
-    if base and all(c.isascii() and c.isalnum() for c in base):
-        return base
-    if ALLOW_NON_LATIN_NAMES and ch.isalnum():
-        return ch
-    return ""
-
-
 def clean_name(name: Any) -> str:
     """
-    Limpia un nombre visible: sin marcas combinadas, sin símbolos raros, solo
-    letras, dígitos, espacios y . _ - '. Puede devolver "" (el que llama debe
-    usar `fallback_name`); `make_person` y `Person.tag` ya lo hacen.
+    Limpia un nombre visible conservando emojis, otros alfabetos y símbolos
+    decorativos: solo quita caracteres de control y espacios sobrantes.
+    Devuelve "" si no hay nada visible (el que llama usa `fallback_name`;
+    `make_person` y `Person.tag` ya lo hacen).
     """
     name = strip_unprintable(name)
-    name = "".join(_safe_name_char(ch) for ch in name)
-    name = re.sub(r"\s+", " ", name).strip(" ._-'")
-    if not any(c.isalnum() for c in name):
+    if BOLD_OPEN or BOLD_CLOSE:  # evita choques con las etiquetas de negrita
+        name = re.sub(r"[*\[\]]", "", name)
+    name = re.sub(r"\s+", " ", name).strip()
+    if not _is_visible(name):
         return ""
-    return name[:64]
+    return name[:64].strip()
 
 
 def normalize_uid(uid: Any) -> Optional[str]:
