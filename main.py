@@ -1,5 +1,19 @@
+"""
+Graya - bot para Anarchy (https://api.anarchyapps.org/developers/bots).
+
+Recibe eventos por webhook firmado (HMAC-SHA256) y responde con la API
+/bot-api/v1. Pensado para un Web Service gratuito de Render.
+
+Variables de entorno:
+  ANARCHY_BOT_TOKEN        token del bot (anb_...)
+  ANARCHY_WEBHOOK_SECRET   secreto del webhook
+
+Inicio local / Render:  python main.py   (o: uvicorn main:app --host 0.0.0.0 --port $PORT)
+Webhook en Anarchy:     https://TU-SERVICIO.onrender.com/webhook
+"""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -8,1120 +22,509 @@ import os
 import random
 import re
 import time
-import unicodedata
-from typing import Any
+import uuid
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any, Optional
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, Response
+import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
+import mentions
+from mentions import Person
 
-# ============================================================
-# CONFIGURACION
-# ============================================================
-
-logging.basicConfig(level=logging.INFO)
-log = logging.getLogger("graya")
-
+# --------------------------------------------------------------------------- #
+# Configuración
+# --------------------------------------------------------------------------- #
 BOT_TOKEN = os.getenv("ANARCHY_BOT_TOKEN", "").strip()
 WEBHOOK_SECRET = os.getenv("ANARCHY_WEBHOOK_SECRET", "").strip()
-API_BASE = os.getenv(
-    "ANARCHY_API_BASE",
-    "https://api.anarchyapps.org/bot-api/v1"
-).rstrip("/")
 
-SIGNATURE_TOLERANCE = 300
-MAX_BODY_SIZE = 1024 * 1024
-PENDING_TTL = 600
-MAX_PENDING = 1000
-
-app = FastAPI(title="Graya Anarchy Bot")
-
-client: httpx.AsyncClient | None = None
-
-# Las solicitudes pendientes se guardan en memoria.
-# Se pierden si Render reinicia el servicio.
-pending_interactions: dict[tuple[str, str], dict[str, Any]] = {}
-
-seen_events: dict[str, float] = {}
-
-
-# ============================================================
-# LIMPIEZA DE TEXTO
-# ============================================================
-
-EMOJI_PATTERN = re.compile(
-    "["
-    "\U0001F000-\U0001FAFF"
-    "\U00002600-\U000027BF"
-    "\U0000FE00-\U0000FE0F"
-    "\U0001F1E6-\U0001F1FF"
-    "\U0000200D"
-    "]+",
-    flags=re.UNICODE,
-)
-
-
-def clean_text(value: Any) -> str:
-    """Elimina emojis y caracteres de control invisibles."""
-    text = str(value or "")
-    result = []
-
-    for char in text:
-        category = unicodedata.category(char)
-
-        if char == "\n":
-            result.append(char)
-            continue
-
-        if ord(char) < 32 or category in {"Cc", "Cf", "Cs"}:
-            continue
-
-        result.append(char)
-
-    text = "".join(result)
-    text = EMOJI_PATTERN.sub("", text)
-    return text.strip()
-
-
-def retry_clean_text(value: Any) -> str:
-    """Limpieza adicional para mensajes rechazados por Anarchy."""
-    text = str(value or "")
-    result = []
-
-    for char in text:
-        category = unicodedata.category(char)
-
-        if char == "\n":
-            result.append(char)
-        elif category not in {"Cc", "Cf", "Cs", "Co", "Cn"}:
-            result.append(char)
-
-    return EMOJI_PATTERN.sub("", "".join(result)).strip()
-
-
-def display_name(value: Any) -> str:
-    """Conserva nombres Unicode como kanjis, fuentes y otros alfabetos."""
-    text = str(value or "")
-    result = []
-
-    for char in text:
-        category = unicodedata.category(char)
-        if char in "\r\n" or category in {"Cc", "Cs"}:
-            continue
-        result.append(char)
-
-    return "".join(result).strip()[:80] or "Usuario"
-
-
-# ============================================================
-# LECTURA DE EVENTOS DE ANARCHY
-# ============================================================
-
-def get_containers(event: dict) -> list[dict]:
-    """Obtiene contenedores habituales y anidados de los webhooks."""
-    result = []
-    queue = [event]
-    visited = set()
-
-    while queue:
-        current = queue.pop(0)
-
-        if not isinstance(current, dict):
-            continue
-
-        identity = id(current)
-        if identity in visited:
-            continue
-
-        visited.add(identity)
-        result.append(current)
-
-        for key in (
-            "data", "payload", "event", "result", "item",
-            "interaction", "chat", "message", "author", "sender",
-            "user", "member", "from", "participant", "account",
-        ):
-            value = current.get(key)
-            if isinstance(value, dict):
-                queue.append(value)
-            elif isinstance(value, list):
-                queue.extend(item for item in value if isinstance(item, dict))
-
-    return result
-
-
-def get_message_data(event: dict) -> dict:
-    for container in get_containers(event):
-        message = container.get("message")
-        if isinstance(message, dict):
-            return message
-
-    return event
-
-
-def get_value(containers: list[dict], *keys: str) -> str:
-    for container in containers:
-        for key in keys:
-            value = container.get(key)
-            if value is not None and str(value).strip():
-                return str(value).strip()
-
-    return ""
-
-
-def get_room_id(event: dict) -> str:
-    return get_value(
-        get_containers(event),
-        "threadId",
-        "thread_id",
-        "roomId",
-        "room_id",
-    )
-
-
-def get_message_id(event: dict) -> str:
-    return get_value(
-        get_containers(event),
-        "messageId",
-        "message_id",
-    )
-
-
-def get_author(message: dict, event: dict | None = None) -> tuple[str, str]:
-    """
-    Busca al autor en el mensaje y en los contenedores del webhook.
-    Conserva los nombres Unicode sin normalizarlos.
-    """
-    containers = [message]
-    if isinstance(event, dict):
-        containers.extend(get_containers(event))
-
-    author_keys = (
-    "author", "sender", "user", "member",
-    "from", "participant", "account",
-    "host", "owner", "leader", "creator",
-)
-
-    for container in containers:
-        for key in author_keys:
-            author = container.get(key)
-            if not isinstance(author, dict):
-                continue
-
-            uid = (
-                author.get("uid")
-                or author.get("userId")
-                or author.get("user_id")
-                or author.get("id")
-                or ""
-            )
-            name = (
-                author.get("nickname")
-                or author.get("displayName")
-                or author.get("display_name")
-                or author.get("username")
-                or author.get("name")
-                or ""
-            )
-
-            if uid or name:
-                return str(uid).strip(), display_name(name or "Usuario")
-
-    # Algunos webhooks entregan los datos del autor directamente en message.
-    uid = (
-        message.get("authorUid")
-        or message.get("author_uid")
-        or message.get("senderUid")
-        or message.get("sender_uid")
-        or ""
-    )
-    name = (
-        message.get("authorName")
-        or message.get("author_name")
-        or message.get("senderName")
-        or message.get("sender_name")
-        or message.get("nickname")
-        or message.get("displayName")
-        or message.get("display_name")
-        or ""
-    )
-    return str(uid).strip(), display_name(name or "Usuario")
-
-
-# ============================================================
-# DETECCION DE MENCIONES
-# ============================================================
-
-def get_mentions(message: dict, args: str) -> dict[str, str] | None:
-    """
-    Busca primero menciones verificadas de Anarchy.
-
-    Si no existen, utiliza TODO el texto de args como destinatario.
-    Acepta espacios, fuentes Unicode, kanjis, árabe y otros símbolos.
-
-    Un nombre escrito no equivale a un UID verificado.
-    """
-
-    for field in ("mentions", "mentionedUsers", "mentioned_users"):
-        mentions = message.get(field)
-
-        if isinstance(mentions, dict):
-            mentions = mentions.get("users", [])
-
-        if not isinstance(mentions, list):
-            continue
-
-        for mention in mentions:
-            if isinstance(mention, str):
-                # Una cadena en mentions puede ser un UID nativo.
-                uid = mention.strip()
-                if uid:
-                    return {"uid": uid, "name": "Usuario"}
-
-            if not isinstance(mention, dict):
-                continue
-
-            nested_user = mention.get("user")
-            if isinstance(nested_user, dict):
-                mention = nested_user
-
-            uid = (
-                mention.get("uid")
-                or mention.get("userId")
-                or mention.get("user_id")
-                or mention.get("id")
-                or ""
-            )
-
-            name = (
-                mention.get("nickname")
-                or mention.get("displayName")
-                or mention.get("display_name")
-                or mention.get("name")
-                or ""
-            )
-
-            if uid or name:
-                return {
-                    "uid": str(uid).strip(),
-                    "name": display_name(name or "Usuario"),
-                }
-
-    # No se encontró una mención estructurada.
-    raw = str(args or "").strip()
-
-    if not raw:
-        return None
-
-    # Acepta etiquetas como <@123456> o <@!123456>.
-    tagged = re.fullmatch(r"<@!?([^>]+)>", raw)
-
-    if tagged:
-        uid = tagged.group(1).strip()
-        if uid:
-            return {"uid": uid, "name": "Usuario"}
-
-    # Quita únicamente el @ inicial.
-    if raw.startswith("@"):
-        raw = raw[1:]
-
-    raw = raw.strip()
-
-    if not raw:
-        return None
-
-    # No se utiliza regex \w: se conserva el nombre completo.
-    return {
-        "uid": "",
-        "name": display_name(raw),
-    }
-
-
-# ============================================================
-# CONEXION Y ENVIO A ANARCHY
-# ============================================================
-
-def get_client() -> httpx.AsyncClient:
-    if client is None:
-        raise RuntimeError("El cliente HTTP todavía no está iniciado.")
-    return client
-
-
-async def post_anarchy(
-    thread_id: str,
-    payload: dict,
-) -> tuple[int, dict]:
-    response = await get_client().post(
-        f"{API_BASE}/threads/{thread_id}/messages",
-        json=payload,
-        headers={
-            "Authorization": f"Bot {BOT_TOKEN}",
-            "Content-Type": "application/json",
-        },
-    )
-
-    try:
-        data = response.json()
-    except Exception:
-        data = {}
-
-    return response.status_code, data if isinstance(data, dict) else {}
-
-
-def extract_sent_message_id(data: dict) -> str:
-    containers = get_containers(data)
-
-    return get_value(
-        containers,
-        "messageId",
-        "message_id",
-        "id",
-    )
-
-
-async def send_message(
-    thread_id: str,
-    content: str,
-    reply_id: str | None = None,
-    buttons: list[dict] | None = None,
-    return_message_id: bool = False,
-):
-    """
-    Envía mensajes a Anarchy.
-
-    Mantiene replyMessageId cuando es válido.
-    Si recibe HTTP 400, prueba versiones progresivamente más limpias.
-    En solicitudes interactivas, nunca elimina los botones al reintentar.
-    """
-
-    if not thread_id:
-        return None if return_message_id else False
-
-    original = clean_text(content)
-
-    if not original:
-        original = "No hay contenido para mostrar."
-
-    base_payload: dict[str, Any] = {
-        "content": original,
-    }
-
-    if reply_id and str(reply_id).isdigit():
-        base_payload["replyMessageId"] = str(reply_id)
-
-    if buttons:
-        base_payload["buttons"] = buttons
-
-    attempts: list[dict] = [dict(base_payload)]
-
-    # Primer reintento: eliminar caracteres especiales invisibles.
-    cleaned_payload = dict(base_payload)
-    cleaned_payload["content"] = retry_clean_text(original)
-
-    if cleaned_payload != attempts[-1]:
-        attempts.append(cleaned_payload)
-
-    # Segundo reintento: eliminar la referencia al mensaje original.
-    no_reply_payload = dict(cleaned_payload)
-    no_reply_payload.pop("replyMessageId", None)
-
-    if no_reply_payload != attempts[-1]:
-        attempts.append(no_reply_payload)
-
-    # Para mensajes normales se permite un fallback genérico.
-    # Para solicitudes con botones, jamás se convierten en texto plano.
-    if not buttons:
-        fallback_payload = {
-            "content": "No fue posible mostrar el mensaje original.",
-        }
-
-        if fallback_payload not in attempts:
-            attempts.append(fallback_payload)
-
-    for index, payload in enumerate(attempts):
-        try:
-            status, data = await post_anarchy(thread_id, payload)
-
-            if 200 <= status < 300:
-                message_id = extract_sent_message_id(data)
-
-                if return_message_id:
-                    return message_id or None
-
-                return True
-
-            if status != 400:
-                log.error("Anarchy rechazó el mensaje. HTTP %s", status)
-                break
-
-            log.warning(
-                "Anarchy respondió HTTP 400. Reintentando envío (%s/%s).",
-                index + 1,
-                len(attempts),
-            )
-
-        except httpx.HTTPError as exc:
-            log.error("Error de conexión con Anarchy: %s", type(exc).__name__)
-            break
-
-    return None if return_message_id else False
-
-
-# ============================================================
-# COMANDOS Y RESPUESTAS
-# ============================================================
-
-INTERACTIONS = {
+API_BASE = "https://api.anarchyapps.org/bot-api/v1"
+PREFIX = "!"
+MAX_BODY_BYTES = 1_000_000       # límite de la API: 1 MB
+SIGNATURE_TOLERANCE = 300        # segundos (5 min, como exige Anarchy)
+DEDUP_TTL = 15 * 60              # segundos
+PENDING_TTL = 15 * 60            # tiempo que los botones esperan respuesta
+GREET_COOLDOWN = 5.0             # segundos entre saludos por chat
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("graya")
+
+# --------------------------------------------------------------------------- #
+# Textos
+# --------------------------------------------------------------------------- #
+# Frases al escribir el nombre del bot ({a} = autor en negrita).
+GREETINGS = [
+    "¡Hola, {a}! Qué alegría verte por aquí 💜",
+    "¡Presente! Gracias por llamarme, {a} 🐾",
+    "Hey {a}, ¡Graya te manda un abrazo virtual! 🌟",
+]
+
+# Comandos con destinatario: botones Aceptar/Rechazar.
+# {a} = quien ejecuta, {r} = destinatario.
+INTERACTIVE: dict[str, dict] = {
     "kiss": {
-        "aliases": ["kiss", "besar", "beso"],
-        "texts": [
-            "{author} le da un beso a {target}.",
-            "{author} se acerca y besa a {target}.",
-            "{author} le da un tierno beso a {target}.",
-        ],
+        "ask": "{r}, {a} quiere darte un beso. ¿Aceptas?",
+        "accept": ["{a} le da un beso a {r}.", "{a} besa a {r} con mucha ternura."],
+        "reject": "{r} rechazó el beso de {a}.",
     },
     "spank": {
-        "aliases": ["spank", "nalguear", "nalgada"],
-        "texts": [
-            "{author} le da una nalgada a {target}.",
-            "{author} sorprende a {target} con una nalgada.",
-        ],
-    },
-    "lick": {
-        "aliases": ["lick", "lamer"],
-        "texts": [
-            "{author} lame a {target}.",
-            "{author} le da una lamida a {target}.",
-        ],
+        "ask": "{r}, {a} quiere darte una nalgada. ¿Aceptas?",
+        "accept": ["{a} le da una nalgada a {r}.", "{a} le da una palmada juguetona a {r}."],
+        "reject": "{r} rechazó la nalgada de {a}.",
     },
     "cuddle": {
-        "aliases": ["cuddle", "acurrucar"],
-        "texts": [
-            "{author} se acurruca junto a {target}.",
-            "{author} se queda abrazad@ a {target}.",
-        ],
+        "ask": "{r}, {a} quiere acurrucarse contigo. ¿Aceptas?",
+        "accept": ["{a} se acurruca con {r}.", "{a} y {r} se acurrucan juntitos."],
+        "reject": "{r} no quiso acurrucarse con {a}.",
     },
     "bite": {
-        "aliases": ["bite", "morder"],
-        "texts": [
-            "{author} le da un mordisco a {target}.",
-            "{author} muerde suavemente a {target}.",
-        ],
+        "ask": "{r}, {a} quiere morderte. ¿Aceptas?",
+        "accept": ["{a} muerde a {r}.", "{a} le da una mordidita a {r}."],
+        "reject": "{r} se escapó de la mordida de {a}.",
     },
     "cheeks": {
-        "aliases": ["cheeks", "cachetes"],
-        "texts": [
-            "{author} le pellizca los cachetes a {target}.",
-            "{author} acaricia los cachetes de {target}.",
-        ],
+        "ask": "{r}, {a} quiere apretarte las mejillas. ¿Aceptas?",
+        "accept": ["{a} le aprieta las mejillas a {r}.", "{a} le estira las mejillas a {r}."],
+        "reject": "{r} protegió sus mejillas de {a}.",
     },
     "feed": {
-        "aliases": ["feed", "alimentar"],
-        "texts": [
-            "{author} le ofrece comida a {target}.",
-            "{author} alimenta a {target}.",
-        ],
+        "ask": "{r}, {a} quiere darte de comer. ¿Aceptas?",
+        "accept": ["{a} le da de comer a {r}.", "{a} alimenta a {r} con mucho cariño."],
+        "reject": "{r} no quiso que {a} le diera de comer.",
     },
     "handhold": {
-        "aliases": ["handhold", "tomarmano", "mano"],
-        "texts": [
-            "{author} toma la mano de {target}.",
-            "{author} entrelaza su mano con la de {target}.",
-        ],
+        "ask": "{r}, {a} quiere tomarte de la mano. ¿Aceptas?",
+        "accept": ["{a} toma de la mano a {r}.", "{a} y {r} caminan de la mano."],
+        "reject": "{r} no quiso tomarse de la mano con {a}.",
     },
     "hug": {
-        "aliases": ["hug", "abrazar", "abrazo"],
-        "texts": [
-            "{author} abraza a {target}.",
-            "{author} le da un fuerte abrazo a {target}.",
-        ],
+        "ask": "{r}, {a} quiere darte un abrazo. ¿Aceptas?",
+        "accept": ["{a} abraza a {r}.", "{a} le da un abrazo bien fuerte a {r}."],
+        "reject": "{r} rechazó el abrazo de {a}.",
     },
     "kick": {
-        "aliases": ["kick", "patear", "patada"],
-        "texts": [
-            "{author} le da una patada a {target}.",
-            "{author} intenta darle una patada a {target}.",
-        ],
+        "ask": "{r}, {a} quiere darte una patada. ¿Aceptas?",
+        "accept": ["{a} le da una patada a {r}.", "{a} patea a {r} sin piedad."],
+        "reject": "{r} esquivó la patada de {a}.",
     },
     "pat": {
-        "aliases": ["pat", "acariciar", "caricia"],
-        "texts": [
-            "{author} acaricia la cabeza de {target}.",
-            "{author} le da unas palmaditas a {target}.",
-        ],
+        "ask": "{r}, {a} quiere acariciarte la cabeza. ¿Aceptas?",
+        "accept": ["{a} le acaricia la cabeza a {r}.", "{a} le da palmaditas a {r}."],
+        "reject": "{r} rechazó las caricias de {a}.",
     },
     "tickle": {
-        "aliases": ["tickle", "cosquillas"],
-        "texts": [
-            "{author} le hace cosquillas a {target}.",
-            "{author} intenta hacer reír a {target} con cosquillas.",
-        ],
-    },
-    "cry": {
-        "aliases": ["cry", "llorar"],
-        "texts": [
-            "{author} comienza a llorar.",
-            "{author} no puede contener las lágrimas.",
-        ],
-    },
-    "dance": {
-        "aliases": ["dance", "bailar"],
-        "texts": [
-            "{author} comienza a bailar.",
-            "{author} se pone a bailar alegremente.",
-        ],
-    },
-    "pout": {
-        "aliases": ["pout", "puchero"],
-        "texts": [
-            "{author} hace un puchero.",
-            "{author} cruza los brazos y hace un puchero.",
-        ],
-    },
-    "wag": {
-        "aliases": ["wag", "cola"],
-        "texts": [
-            "{author} mueve la cola alegremente.",
-            "{author} no puede dejar de mover la cola.",
-        ],
-    },
-    "blush": {
-        "aliases": ["blush", "sonrojar"],
-        "texts": [
-            "{author} se sonroja.",
-            "{author} intenta ocultar su sonrojo.",
-        ],
-    },
-    "happy": {
-        "aliases": ["happy", "feliz"],
-        "texts": [
-            "{author} se siente muy feliz.",
-            "{author} sonríe con alegría.",
-        ],
+        "ask": "{r}, {a} quiere hacerte cosquillas. ¿Aceptas?",
+        "accept": ["{a} le hace cosquillas a {r}.", "{a} ataca a {r} con cosquillas."],
+        "reject": "{r} no quiso cosquillas de {a}.",
     },
 }
 
+# Comandos individuales (ignoran menciones y replies).
+WAG = "{a} está moviendo la cola felizmente."
+HAPPY = ["{a} está muy feliz.", "{a} salta de alegría."]
 
-COMMANDS = {}
+# Híbridos sin botones: (respuesta sola, respuesta con destinatario).
+HYBRID_PLAIN: dict[str, tuple[str, str]] = {
+    "cry": ("{a} está llorando.", "{a} está llorando por culpa de {r}."),
+    "pout": ("{a} está haciendo pucheros.", "{a} le hace pucheros a {r}."),
+    "blush": ("{a} se sonroja.", "{a} se sonroja por {r}."),
+}
 
-for action, information in INTERACTIONS.items():
-    for alias in information["aliases"]:
-        COMMANDS[alias] = action
+# Híbrido con botones.
+DANCE = {
+    "solo": "{a} está bailando.",
+    "ask": "{r}, {a} te invita a bailar. ¿Aceptas?",
+    "accept": ["{a} y {r} bailan juntos."],
+    "reject": "{r} rechazó bailar con {a}.",
+}
+
+# Mensajes de apoyo
+MSG_NO_TARGET = "{a}, menciona a alguien o responde a su mensaje para usar {cmd}."
+MSG_AMBIGUOUS = "{a}, no pude saber con certeza a quién te refieres. Menciona a una sola persona o responde a su mensaje."
+MSG_INVALID = "{a}, no pude identificar a esa persona. Intenta mencionarla de nuevo o responde a su mensaje."
+MSG_SELF = "{a}, no puedes hacer eso contigo mismo."
+MSG_BOT = "{a}, ¡qué lindo detalle! Pero yo solo soy un bot; mejor inténtalo con una persona 💜"
+
+COMMANDS = set(INTERACTIVE) | set(HYBRID_PLAIN) | {"dance", "wag", "happy"}
+COMMAND_RE = re.compile(r"^\s*" + re.escape(PREFIX) + r"([^\W\d_]+)", re.UNICODE)
+NAME_RE = re.compile(r"(?<!\w)@?gr+a+y+a+(?!\w)", re.IGNORECASE | re.UNICODE)
+
+BUTTONS = [
+    {"id": "accept", "label": "Aceptar"},
+    {"id": "reject", "label": "Rechazar"},
+]
 
 
-def get_command(content: str) -> tuple[str, str] | None:
-    match = re.match(
-        r"^\s*/([^\s]+)(?:\s+(.*))?$",
-        content,
-        flags=re.DOTALL,
-    )
-
-    if not match:
+# --------------------------------------------------------------------------- #
+# Verificación del webhook
+# --------------------------------------------------------------------------- #
+def verify_webhook(raw_body: bytes, headers) -> Optional[dict]:
+    """Valida timestamp y firma HMAC-SHA256 (`timestamp.cuerpo`). None = rechazar."""
+    ts = headers.get("x-anarchy-bot-timestamp", "")
+    sig = headers.get("x-anarchy-bot-signature", "")
+    if not ts.isdigit() or not sig.startswith("v1="):
         return None
-
-    command = match.group(1).casefold()
-    args = match.group(2) or ""
-
-    return command, args
-
-
-def make_interaction_text(
-    action: str,
-    author: str,
-    target: str | None = None,
-) -> str:
-    template = random.choice(INTERACTIONS[action]["texts"])
-
-    return clean_text(
-        template.format(
-            author=display_name(author),
-            target=display_name(target) if target else "",
-        )
-    )
-
-
-def get_help() -> str:
-    return (
-        "GRAYA - COMANDOS\n\n"
-        "Interacciones:\n"
-        "/kiss - Besar\n"
-        "/spank - Dar una nalgada\n"
-        "/lick - Lamer\n"
-        "/cuddle - Acurrucarse\n"
-        "/bite - Morder\n"
-        "/cheeks - Acariciar los cachetes\n"
-        "/feed - Alimentar\n"
-        "/handhold - Tomar de la mano\n"
-        "/hug - Abrazar\n"
-        "/kick - Dar una patada\n"
-        "/pat - Acariciar\n"
-        "/tickle - Hacer cosquillas\n"
-        "/cry - Llorar\n"
-        "/dance - Bailar\n"
-        "/pout - Hacer un puchero\n"
-        "/wag - Mover la cola\n"
-        "/blush - Sonrojarse\n"
-        "/happy - Estar feliz\n\n"
-        "También puedes usar /ayuda."
-    )
-
-
-# ============================================================
-# SOLICITUDES DE INTERACCION
-# ============================================================
-
-def clean_pending():
-    now = time.monotonic()
-
-    for key, session in list(pending_interactions.items()):
-        if session.get("expires_at", 0) <= now:
-            pending_interactions.pop(key, None)
-
-    while len(pending_interactions) > MAX_PENDING:
-        oldest = min(
-            pending_interactions,
-            key=lambda key: pending_interactions[key].get("created_at", 0),
-        )
-        pending_interactions.pop(oldest, None)
-
-
-async def create_interaction_request(
-    room_id: str,
-    message: dict,
-    source_message_id: str,
-    author_uid: str,
-    author_name: str,
-    target: dict,
-    action: str,
-):
-    target_uid = str(target.get("uid") or "").strip()
-    target_name = display_name(target.get("name"))
-
-    # Sin UID no existe una forma segura de verificar quién pulsa el botón.
-    if not target_uid:
-        await send_message(
-            room_id,
-            (
-                f"No puedo verificar la cuenta de {target_name}. "
-                "Para enviar una solicitud, utiliza una mención real de Anarchy "
-                "o una etiqueta de usuario con su ID."
-            ),
-            reply_id=source_message_id,
-        )
-        return
-
-    response_text = make_interaction_text(
-        action,
-        author_name,
-        target_name,
-    )
-
-    buttons = [
-        {"id": "social_accept", "label": "ACEPTAR"},
-        {"id": "social_reject", "label": "RECHAZAR"},
-    ]
-
-    prompt = (
-        f"{author_name} quiere realizar la interacción "
-        f"'{action}' contigo, {target_name}. "
-        "¿Aceptas?"
-    )
-
-    prompt_id = await send_message(
-        room_id,
-        prompt,
-        reply_id=source_message_id,
-        buttons=buttons,
-        return_message_id=True,
-    )
-
-    if not prompt_id:
-        await send_message(
-            room_id,
-            "No pude publicar la solicitud de interacción.",
-            reply_id=source_message_id,
-        )
-        return
-
-    clean_pending()
-
-    pending_interactions[(room_id, str(prompt_id))] = {
-        "author_uid": str(author_uid),
-        "author_name": display_name(author_name),
-        "target_uid": target_uid,
-        "target_name": target_name,
-        "action": action,
-        "response": response_text,
-        "created_at": time.monotonic(),
-        "expires_at": time.monotonic() + PENDING_TTL,
-    }
-
-
-def get_interaction_actor(event: dict) -> str:
-    """
-    Solo acepta una identidad UID explícita del usuario que pulsó.
-    No autoriza mediante nickname ni mediante un ID genérico.
-    """
-    for container in get_containers(event):
-        user = container.get("user")
-        if not isinstance(user, dict):
-            user = container.get("actor")
-        if not isinstance(user, dict):
-            user = container.get("member")
-
-        if isinstance(user, dict):
-            uid = user.get("uid") or user.get("userId") or user.get("user_id")
-            if uid:
-                return str(uid).strip()
-
-    return ""
-
-
-async def handle_interaction(event: dict):
-    containers = get_containers(event)
-
-    room_id = get_room_id(event)
-    message_id = get_message_id(event)
-
-    button_id = get_value(
-        containers,
-        "buttonId",
-        "button_id",
-    )
-
-    if not room_id or not message_id:
-        return
-
-    key = (room_id, message_id)
-    session = pending_interactions.get(key)
-
-    if not session:
-        return
-
-    if session.get("expires_at", 0) <= time.monotonic():
-        pending_interactions.pop(key, None)
-        return
-
-    actor_uid = get_interaction_actor(event)
-
-    # Solamente el destinatario original puede decidir.
-    if not actor_uid or actor_uid != session["target_uid"]:
-        log.warning(
-            "Se ignoró una interacción pulsada por una cuenta no autorizada."
-        )
-        return
-
-    if button_id not in {"social_accept", "social_reject"}:
-        return
-
-    # Se consume antes de enviar la respuesta para evitar duplicados.
-    pending_interactions.pop(key, None)
-
-    if button_id == "social_accept":
-        result = session["response"]
-    else:
-        result = (
-            f"{session['target_name']} rechazó la interacción de "
-            f"{session['author_name']}."
-        )
-
-    await send_message(
-        room_id,
-        result,
-        reply_id=message_id,
-    )
-
-
-# ============================================================
-# PROCESAMIENTO DE MENSAJES
-# ============================================================
-
-async def process_message(event: dict):
-    containers = get_containers(event)
-
-    event_type = get_value(
-        containers, "type", "eventType", "event_type"
-    ).casefold()
-
-    if event_type in {"interaction", "chat.interaction", "interaction.created"}:
-        await handle_interaction(event)
-        return
-
-    if event_type not in {
-        "message",
-        "message.created",
-        "message_create",
-        "chat.message",
-        "chat.message.in",
-        "chat.message.create",
-        "chat.message.created",
-        "message.received",
-        "chat.message.received",
-    }:
-        return
-
-    room_id = get_room_id(event)
-    message = get_message_data(event)
-
-    if not room_id:
-        return
-
-    author_uid, author_name = get_author(message, event)
-
-    if message.get("isBot") is True:
-        return
-
-    content = str(
-        message.get("content")
-        or message.get("text")
-        or message.get("body")
-        or ""
-    )
-
-    if not content.strip():
-        return
-
-    source_message_id = get_message_id(event)
-
-    # Comandos.
-    command_data = get_command(content)
-
-    if command_data:
-        command, args = command_data
-
-        if command in {"help", "ayuda"}:
-            await send_message(
-                room_id,
-                get_help(),
-                reply_id=source_message_id,
-            )
-            return
-
-        action = COMMANDS.get(command)
-
-        if action:
-            target = get_mentions(message, args)
-
-            if target:
-                await create_interaction_request(
-                    room_id=room_id,
-                    message=message,
-                    source_message_id=source_message_id,
-                    author_uid=author_uid,
-                    author_name=author_name,
-                    target=target,
-                    action=action,
-                )
-                return
-
-            # Sin destinatario, la acción se ejecuta directamente.
-            response = make_interaction_text(
-                action,
-                author_name,
-            )
-
-            await send_message(
-                room_id,
-                response,
-                reply_id=source_message_id,
-            )
-            return
-
-    # Respuesta automática cuando mencionan a Graya.
-    normalized = content.casefold()
-
-    if re.search(r"(?<!\w)graya(?!\w)", normalized):
-        await send_message(
-            room_id,
-            f"Hola, {author_name}. Soy Graya. ¿En qué puedo ayudarte?",
-            reply_id=source_message_id,
-        )
-
-
-# ============================================================
-# SEGURIDAD DEL WEBHOOK
-# ============================================================
-
-def verify_signature(
-    raw: bytes,
-    timestamp: str,
-    signature: str,
-) -> bool:
-    if not WEBHOOK_SECRET or not raw or not timestamp or not signature:
-        return False
-
-    if not timestamp.isascii() or not timestamp.isdigit():
-        return False
-
-    try:
-        stamp = int(timestamp)
-    except ValueError:
-        return False
-
-    if abs(time.time() - stamp) > SIGNATURE_TOLERANCE:
-        return False
-
-    supplied = signature.strip()
-
-    if supplied.startswith("v1="):
-        supplied = supplied[3:]
-
-    if not re.fullmatch(r"[0-9a-fA-F]{64}", supplied):
-        return False
-
+    if abs(time.time() - int(ts)) > SIGNATURE_TOLERANCE:
+        return None
     expected = hmac.new(
-        WEBHOOK_SECRET.encode("utf-8"),
-        timestamp.encode("ascii") + b"." + raw,
-        hashlib.sha256,
+        WEBHOOK_SECRET.encode(), ts.encode() + b"." + raw_body, hashlib.sha256
     ).hexdigest()
-
-    return hmac.compare_digest(expected, supplied.lower())
-
-
-# ============================================================
-# FASTAPI
-# ============================================================
-
-@app.on_event("startup")
-async def startup():
-    global client
-
-    if not BOT_TOKEN:
-        log.warning("ANARCHY_BOT_TOKEN no está configurado.")
-
-    if not WEBHOOK_SECRET:
-        log.warning("ANARCHY_WEBHOOK_SECRET no está configurado.")
-
-    client = httpx.AsyncClient(
-        timeout=httpx.Timeout(15.0),
-        follow_redirects=False,
-    )
+    got = sig[3:]
+    if len(got) != len(expected) or not hmac.compare_digest(got, expected):
+        return None
+    try:
+        data = json.loads(raw_body)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
 
 
-@app.on_event("shutdown")
-async def shutdown():
-    global client
+# --------------------------------------------------------------------------- #
+# Cliente de la API de Anarchy
+# --------------------------------------------------------------------------- #
+class AnarchyClient:
+    def __init__(self) -> None:
+        self.http: Optional[httpx.AsyncClient] = None
+        self.bot: Optional[Person] = None
+        self._last_me_try = 0.0
 
-    if client is not None:
-        await client.aclose()
-        client = None
-
-
-@app.get("/")
-async def root():
-    return {
-        "name": "Graya",
-        "status": "online",
-    }
-
-
-@app.head("/")
-async def root_head():
-    return Response(status_code=200)
-
-
-@app.get("/health")
-async def health():
-    return {
-        "ok": True,
-        "bot": "Graya",
-        "status": "online",
-    }
-
-
-@app.head("/health")
-async def health_head():
-    return Response(status_code=200)
-
-
-async def receive_webhook(request: Request):
-    if not WEBHOOK_SECRET:
-        raise HTTPException(
-            status_code=503,
-            detail="Webhook secret no configurado.",
+    async def start(self) -> None:
+        self.http = httpx.AsyncClient(
+            base_url=API_BASE,
+            headers={"Authorization": f"Bot {BOT_TOKEN}"},
+            timeout=httpx.Timeout(15.0),
         )
 
-    chunks = []
-    total = 0
+    async def close(self) -> None:
+        if self.http:
+            await self.http.aclose()
 
-    async for chunk in request.stream():
-        total += len(chunk)
+    async def _request(self, method: str, path: str, *, body: Optional[dict] = None,
+                       headers: Optional[dict] = None) -> httpx.Response:
+        assert self.http is not None
+        last_exc: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                resp = await self.http.request(method, path, json=body, headers=headers)
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                await asyncio.sleep(1 + attempt)
+                continue
+            if resp.status_code in (429, 503) and attempt < 2:
+                try:
+                    wait = float(resp.headers.get("Retry-After", "2"))
+                except ValueError:
+                    wait = 2.0
+                await asyncio.sleep(min(max(wait, 1.0), 10.0))
+                continue
+            return resp
+        raise last_exc or RuntimeError("request failed")
 
-        if total > MAX_BODY_SIZE:
-            raise HTTPException(
-                status_code=413,
-                detail="Webhook demasiado grande.",
+    @staticmethod
+    def _json(resp: httpx.Response) -> dict:
+        try:
+            data = resp.json()
+            return data if isinstance(data, dict) else {}
+        except ValueError:
+            return {}
+
+    async def refresh_bot(self, force: bool = False) -> None:
+        """GET /me: obtiene el UID y nombre del propio bot."""
+        now = time.time()
+        if self.bot and not force:
+            return
+        if now - self._last_me_try < 30 and not force:
+            return
+        self._last_me_try = now
+        try:
+            resp = await self._request("GET", "/me")
+            if resp.status_code == 200:
+                bot = self._json(resp).get("bot") or {}
+                person = mentions.make_person(bot.get("uid"), bot.get("name"))
+                if person:
+                    self.bot = person
+                    log.info("Bot autenticado: %s (uid=%s)", person.name, person.uid)
+            else:
+                log.error("GET /me falló (%s): %s", resp.status_code, resp.text[:200])
+        except Exception:
+            log.exception("No se pudo consultar /me")
+
+    async def send(self, thread_id: str, content: str, *, buttons: Optional[list] = None,
+                   reply_to: Optional[str] = None) -> Optional[dict]:
+        body: dict[str, Any] = {"content": content[:2000]}
+        if buttons:
+            body["buttons"] = buttons
+        if reply_to:
+            body["replyMessageId"] = str(reply_to)
+        resp = await self._request(
+            "POST", f"/threads/{thread_id}/messages", body=body,
+            headers={"Idempotency-Key": uuid.uuid4().hex},
+        )
+        data = self._json(resp)
+        if resp.status_code >= 400:
+            log.warning("No se pudo enviar (%s): %s", resp.status_code, data.get("anarchy:error"))
+            return None
+        return data.get("message")
+
+    async def get_message(self, thread_id: str, message_id: str) -> Optional[dict]:
+        resp = await self._request("GET", f"/threads/{thread_id}/messages/{message_id}")
+        if resp.status_code != 200:
+            return None
+        return self._json(resp).get("message")
+
+    async def remove_buttons(self, thread_id: str, message_id: str) -> None:
+        try:
+            resp = await self._request(
+                "PATCH", f"/threads/{thread_id}/messages/{message_id}",
+                body={"removeButtons": True},
             )
+            if resp.status_code >= 400:
+                log.warning("No se pudieron quitar los botones (%s)", resp.status_code)
+        except Exception:
+            log.exception("Error quitando botones")
 
-        chunks.append(chunk)
 
-    raw = b"".join(chunks)
+client = AnarchyClient()
 
-    timestamp = request.headers.get(
-        "X-Anarchy-Bot-Timestamp",
-        "",
+
+# --------------------------------------------------------------------------- #
+# Estado en memoria
+# --------------------------------------------------------------------------- #
+@dataclass
+class Pending:
+    kind: str
+    thread_id: str
+    author: Person
+    recipient: Person
+    created: float
+
+
+PENDING: dict[str, Pending] = {}   # messageId del mensaje con botones -> solicitud
+SEEN: dict[str, float] = {}        # eventId -> timestamp (deduplicación)
+LAST_GREET: dict[str, float] = {}  # threadId -> último saludo
+TASKS: set[asyncio.Task] = set()
+
+
+def purge_state() -> None:
+    now = time.time()
+    for key in [k for k, t in SEEN.items() if now - t > DEDUP_TTL]:
+        SEEN.pop(key, None)
+    for key in [k for k, p in PENDING.items() if now - p.created > PENDING_TTL]:
+        PENDING.pop(key, None)
+    while len(PENDING) > 2000:
+        PENDING.pop(next(iter(PENDING)), None)
+    while len(LAST_GREET) > 2000:
+        LAST_GREET.pop(next(iter(LAST_GREET)), None)
+
+
+def is_bot(person: Person) -> bool:
+    return client.bot is not None and person.uid == client.bot.uid
+
+
+# --------------------------------------------------------------------------- #
+# Lógica de comandos
+# --------------------------------------------------------------------------- #
+def parse_command(content: str) -> Optional[str]:
+    match = COMMAND_RE.match(content)
+    return match.group(1).lower() if match else None
+
+
+def unresolved_text(cmd: str, res: mentions.Resolution) -> str:
+    a = res.author.tag  # type: ignore[union-attr]
+    if res.status == mentions.AMBIGUOUS:
+        return MSG_AMBIGUOUS.format(a=a)
+    if res.status == mentions.INVALID:
+        return MSG_INVALID.format(a=a)
+    return MSG_NO_TARGET.format(a=a, cmd=f"{PREFIX}{cmd}")
+
+
+async def ask_with_buttons(thread_id: str, kind: str, spec: dict, a: Person, r: Person) -> None:
+    text = spec["ask"].format(a=a.tag, r=r.tag)
+    sent = await client.send(thread_id, text, buttons=BUTTONS)
+    if sent and sent.get("messageId"):
+        purge_state()
+        PENDING[str(sent["messageId"])] = Pending(kind, thread_id, a, r, time.time())
+
+
+async def run_command(thread_id: str, cmd: str, res: mentions.Resolution) -> None:
+    a = res.author
+    assert a is not None
+
+    # B) Individuales: ignoran menciones y replies
+    if cmd == "wag":
+        await client.send(thread_id, WAG.format(a=a.tag))
+        return
+    if cmd == "happy":
+        await client.send(thread_id, random.choice(HAPPY).format(a=a.tag))
+        return
+
+    recipient = res.recipient
+
+    # C) Híbridos: solos o con destinatario
+    if cmd in HYBRID_PLAIN or cmd == "dance":
+        if res.status in (mentions.AMBIGUOUS, mentions.INVALID):
+            await client.send(thread_id, unresolved_text(cmd, res))
+            return
+        if recipient is not None and recipient.uid == a.uid:
+            recipient = None  # mencionarse a sí mismo = usarlo solo
+        if cmd == "dance":
+            if recipient is None:
+                await client.send(thread_id, DANCE["solo"].format(a=a.tag))
+            elif is_bot(recipient):
+                await client.send(thread_id, MSG_BOT.format(a=a.tag))
+            else:
+                await ask_with_buttons(thread_id, "dance", DANCE, a, recipient)
+            return
+        solo, duo = HYBRID_PLAIN[cmd]
+        if recipient is None:
+            await client.send(thread_id, solo.format(a=a.tag))
+        else:
+            await client.send(thread_id, duo.format(a=a.tag, r=recipient.tag))
+        return
+
+    # A) Con destinatario obligatorio
+    if res.status != mentions.OK or recipient is None:
+        await client.send(thread_id, unresolved_text(cmd, res))
+        return
+    if recipient.uid == a.uid:
+        await client.send(thread_id, MSG_SELF.format(a=a.tag))
+        return
+    if is_bot(recipient):
+        await client.send(thread_id, MSG_BOT.format(a=a.tag))
+        return
+    await ask_with_buttons(thread_id, cmd, INTERACTIVE[cmd], a, recipient)
+
+
+async def on_message(ev: dict) -> None:
+    msg = ev.get("message")
+    if not isinstance(msg, dict):
+        return
+    thread_id = str(ev.get("threadId") or "")
+    content = (msg.get("content") or "").strip()
+    if not thread_id or not content:
+        return
+
+    cmd = parse_command(content)
+    greet = False
+    if cmd is not None:
+        if cmd not in COMMANDS:
+            return
+    elif NAME_RE.search(content):
+        greet = True
+    else:
+        mentions.person_from_user(msg.get("author"))  # solo cachea el nombre
+        return
+
+    if client.bot is None:
+        await client.refresh_bot()
+
+    res = await mentions.resolve(
+        ev, client.get_message, bot=client.bot,
+        need_recipient=(cmd is not None and cmd not in ("wag", "happy")),
     )
+    if res.author is None or is_bot(res.author):
+        return
 
-    signature = request.headers.get(
-        "X-Anarchy-Bot-Signature",
-        "",
-    )
+    if greet:
+        now = time.time()
+        if now - LAST_GREET.get(thread_id, 0.0) < GREET_COOLDOWN:
+            return
+        LAST_GREET[thread_id] = now
+        purge_state()
+        await client.send(thread_id, random.choice(GREETINGS).format(a=res.author.tag))
+        return
 
-    if not verify_signature(raw, timestamp, signature):
-        raise HTTPException(
-            status_code=401,
-            detail="Firma del webhook inválida.",
-        )
+    assert cmd is not None
+    await run_command(thread_id, cmd, res)
 
+
+async def on_interaction(ev: dict) -> None:
+    user = ev.get("user") if isinstance(ev.get("user"), dict) else {}
+    uid = mentions.normalize_uid(user.get("uid"))
+    mentions.remember(uid, user.get("nickname"))
+    message_id = str(ev.get("messageId") or "")
+    button = ev.get("buttonId")
+    pend = PENDING.get(message_id)
+    if pend is None or uid is None or button not in ("accept", "reject"):
+        return
+    if str(ev.get("threadId") or "") != pend.thread_id:
+        return
+    if uid != pend.recipient.uid:  # solo el destinatario puede responder
+        return
+    if time.time() - pend.created > PENDING_TTL:
+        PENDING.pop(message_id, None)
+        await client.remove_buttons(pend.thread_id, message_id)
+        return
+
+    PENDING.pop(message_id, None)  # sin await antes: evita doble ejecución
+    await client.remove_buttons(pend.thread_id, message_id)
+
+    spec = DANCE if pend.kind == "dance" else INTERACTIVE[pend.kind]
+    template = random.choice(spec["accept"]) if button == "accept" else spec["reject"]
+    text = template.format(a=pend.author.tag, r=pend.recipient.tag)
+    await client.send(pend.thread_id, text, reply_to=message_id)
+
+
+async def process_event(ev: dict) -> None:
     try:
-        event = json.loads(raw)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise HTTPException(
-            status_code=400,
-            detail="JSON inválido.",
-        )
-
-    if not isinstance(event, dict):
-        raise HTTPException(
-            status_code=400,
-            detail="El evento debe ser un objeto JSON.",
-        )
-
-    event_id = get_value(
-        get_containers(event),
-        "eventId",
-        "event_id",
-    )
-
-    if not event_id:
-        event_id = hashlib.sha256(raw).hexdigest()
-
-    now = time.monotonic()
-
-    # Limpieza de eventos duplicados antiguos.
-    for key, created in list(seen_events.items()):
-        if now - created > 900:
-            seen_events.pop(key, None)
-
-    if event_id in seen_events:
-        return {"ok": True, "duplicate": True}
-
-    seen_events[event_id] = now
-
-    try:
-        await process_message(event)
+        kind = ev.get("type")
+        if kind == "message":
+            await on_message(ev)
+        elif kind == "interaction":
+            await on_interaction(ev)
+        # message.edited, room.*, thread.*, ping... se ignoran a propósito
     except Exception:
-        log.exception("Error procesando un evento de Anarchy.")
+        log.exception("Error procesando evento %s", ev.get("eventId"))
 
-    return {"ok": True}
+
+# --------------------------------------------------------------------------- #
+# Servidor web (mantiene activo el Web Service de Render)
+# --------------------------------------------------------------------------- #
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    if not BOT_TOKEN or not WEBHOOK_SECRET:
+        raise RuntimeError("Faltan ANARCHY_BOT_TOKEN y/o ANARCHY_WEBHOOK_SECRET")
+    await client.start()
+    await client.refresh_bot(force=True)
+    log.info("Graya lista.")
+    yield
+    await client.close()
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.api_route("/", methods=["GET", "HEAD"])
+@app.api_route("/health", methods=["GET", "HEAD"])
+async def health() -> dict:
+    return {"status": "ok", "bot": "Graya"}
 
 
 @app.post("/webhook")
-async def webhook(request: Request):
-    return await receive_webhook(request)
-
-
 @app.post("/")
-async def webhook_root(request: Request):
-    return await receive_webhook(request)
+async def webhook(request: Request):
+    raw = await request.body()
+    if len(raw) > MAX_BODY_BYTES:
+        return JSONResponse({"error": "payload_too_large"}, status_code=413)
+    ev = verify_webhook(raw, request.headers)
+    if ev is None:
+        return JSONResponse({"error": "invalid_signature"}, status_code=401)
+
+    event_id = ev.get("eventId")
+    if event_id:
+        if event_id in SEEN:
+            return {"ok": True, "duplicate": True}
+        SEEN[str(event_id)] = time.time()
+
+    # Anarchy exige responder 2xx en menos de 5 s: se procesa en segundo plano.
+    task = asyncio.create_task(process_event(ev))
+    TASKS.add(task)
+    task.add_done_callback(TASKS.discard)
+    return {"ok": True}
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "10000")))
