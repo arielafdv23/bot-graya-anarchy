@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 import hashlib
@@ -9,641 +10,772 @@ import random
 import re
 import time
 import unicodedata
-
-from collections import OrderedDict
-from contextlib import asynccontextmanager
-from urllib.parse import quote
+from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, Response
 
 
 # ============================================================
 # CONFIGURACION
 # ============================================================
 
-BOT_NAME = "Graya"
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("graya")
 
 BOT_TOKEN = os.getenv("ANARCHY_BOT_TOKEN", "").strip()
 WEBHOOK_SECRET = os.getenv("ANARCHY_WEBHOOK_SECRET", "").strip()
-
 API_BASE = os.getenv(
     "ANARCHY_API_BASE",
     "https://api.anarchyapps.org/bot-api/v1"
 ).rstrip("/")
 
-MAX_BODY_SIZE = 1024 * 1024
 SIGNATURE_TOLERANCE = 300
-MAX_SEEN_EVENTS = 3000
-MAX_MESSAGE_LENGTH = 1900
+MAX_BODY_SIZE = 1024 * 1024
+PENDING_TTL = 600
+MAX_PENDING = 1000
 
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s %(levelname)s: %(message)s"
-)
-
-log = logging.getLogger("graya")
-
-seen_events = OrderedDict()
+app = FastAPI(title="Graya Anarchy Bot")
 
 client: httpx.AsyncClient | None = None
 
+# Las solicitudes pendientes se guardan en memoria.
+# Se pierden si Render reinicia el servicio.
+pending_interactions: dict[tuple[str, str], dict[str, Any]] = {}
+
+seen_events: dict[str, float] = {}
+
 
 # ============================================================
-# CONEXION CON ANARCHY
+# LIMPIEZA DE TEXTO
 # ============================================================
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    global client
-
-    if not BOT_TOKEN or not WEBHOOK_SECRET:
-        log.warning(
-            "Faltan ANARCHY_BOT_TOKEN o ANARCHY_WEBHOOK_SECRET."
-        )
-
-    client = httpx.AsyncClient(
-        timeout=httpx.Timeout(15.0)
-    )
-
-    log.info("Graya está iniciando.")
-
-    yield
-
-    if client:
-        await client.aclose()
-
-    log.info("Graya se ha detenido.")
-
-
-app = FastAPI(
-    title="Graya - Anarchy Bot",
-    docs_url=None,
-    redoc_url=None,
-    openapi_url=None,
-    lifespan=lifespan
+EMOJI_PATTERN = re.compile(
+    "["
+    "\U0001F000-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "\U0000FE00-\U0000FE0F"
+    "\U0001F1E6-\U0001F1FF"
+    "\U0000200D"
+    "]+",
+    flags=re.UNICODE,
 )
 
 
-def verify_signature(
-    raw_body: bytes,
-    timestamp: str,
-    signature: str
-) -> bool:
+def clean_text(value: Any) -> str:
+    """Elimina emojis y caracteres de control invisibles."""
+    text = str(value or "")
+    result = []
 
-    if not raw_body or not timestamp or not signature:
-        return False
+    for char in text:
+        category = unicodedata.category(char)
 
-    if not timestamp.isascii() or not timestamp.isdigit():
-        return False
+        if char == "\n":
+            result.append(char)
+            continue
 
-    try:
-        timestamp_number = int(timestamp)
-    except ValueError:
-        return False
+        if ord(char) < 32 or category in {"Cc", "Cf", "Cs"}:
+            continue
 
-    if abs(time.time() - timestamp_number) > SIGNATURE_TOLERANCE:
-        return False
+        result.append(char)
 
-    if not signature.startswith("v1="):
-        return False
-
-    supplied_signature = signature[3:]
-
-    if not re.fullmatch(
-        r"[0-9a-fA-F]{64}",
-        supplied_signature
-    ):
-        return False
-
-    expected_signature = hmac.new(
-        WEBHOOK_SECRET.encode("utf-8"),
-        timestamp.encode("ascii") + b"." + raw_body,
-        hashlib.sha256
-    ).hexdigest()
-
-    return hmac.compare_digest(
-        expected_signature,
-        supplied_signature.lower()
-    )
+    text = "".join(result)
+    text = EMOJI_PATTERN.sub("", text)
+    return text.strip()
 
 
-async def send_message(
-    thread_id: str,
-    content: str,
-    reply_id: str | None = None
-) -> bool:
+def retry_clean_text(value: Any) -> str:
+    """Limpieza adicional para mensajes rechazados por Anarchy."""
+    text = str(value or "")
+    result = []
 
-    if not client or not BOT_TOKEN or not thread_id:
-        return False
+    for char in text:
+        category = unicodedata.category(char)
 
-     # Limpiar caracteres invisibles o de formato de menciones que Anarchy rechaza con 400
-    content = "".join(
-        ch for ch in str(content)
-        if ch in ("\n", "\t") or ord(ch) >= 32
-    )
-    content = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]", "", content)
-    content = content.replace("@", "").strip()
+        if char == "\n":
+            result.append(char)
+        elif category not in {"Cc", "Cf", "Cs", "Co", "Cn"}:
+            result.append(char)
 
-    if not content:
-        return False
+    return EMOJI_PATTERN.sub("", "".join(result)).strip()
 
-    # Mantener un margen respecto al límite de Anarchy.
-    content = content[:MAX_MESSAGE_LENGTH]
 
-    body = {"content": content}
-
-    url = (
-        f"{API_BASE}/threads/"
-        f"{quote(str(thread_id), safe='')}/messages"
-    )
-
-    try:
-        response = await client.post(
-            url,
-            headers={
-                "Authorization": f"Bot {BOT_TOKEN}",
-                "Accept": "application/json"
-            },
-            json=body
-        )
-
-        if response.is_success:
-            log.info("Mensaje enviado correctamente.")
-            return True
-
-        log.warning(
-            "Anarchy rechazó el mensaje. HTTP %s",
-            response.status_code
-        )
-
-        # Si falla únicamente la referencia de respuesta,
-        # intentar enviar el mismo mensaje sin ella.
-        if (
-            response.status_code == 400
-            and "replyMessageId" in body
-        ):
-            body.pop("replyMessageId")
-
-            response = await client.post(
-                url,
-                headers={
-                    "Authorization": f"Bot {BOT_TOKEN}",
-                    "Accept": "application/json"
-                },
-                json=body
-            )
-
-            return response.is_success
-
-        return False
-
-    except httpx.HTTPError as exc:
-        log.error(
-            "Error de conexión con Anarchy: %s",
-            type(exc).__name__
-        )
-        return False
+def display_name(value: Any) -> str:
+    """Prepara nombres para mostrarlos sin emojis ni controles."""
+    return clean_text(value)[:80] or "Usuario"
 
 
 # ============================================================
-# UTILIDADES PARA LOS WEBHOOKS
+# LECTURA DE EVENTOS DE ANARCHY
 # ============================================================
 
 def get_containers(event: dict) -> list[dict]:
-    """Busca los datos dentro de los posibles sobres del webhook."""
-
-    queue = [event]
+    """Obtiene los contenedores habituales de los webhooks."""
     result = []
+    queue = [event]
     visited = set()
 
-    while queue and len(result) < 16:
+    while queue:
         current = queue.pop(0)
 
-        if id(current) in visited:
+        if not isinstance(current, dict):
             continue
 
-        visited.add(id(current))
+        identity = id(current)
+        if identity in visited:
+            continue
+
+        visited.add(identity)
         result.append(current)
 
         for key in ("data", "payload", "event", "result", "item"):
-            child = current.get(key)
-
-            if isinstance(child, dict):
-                queue.append(child)
+            value = current.get(key)
+            if isinstance(value, dict):
+                queue.append(value)
 
     return result
 
 
 def get_message_data(event: dict) -> dict:
-    containers = get_containers(event)
-
-    for container in containers:
+    for container in get_containers(event):
         message = container.get("message")
-
         if isinstance(message, dict):
             return message
 
+    return event
+
+
+def get_value(containers: list[dict], *keys: str) -> str:
     for container in containers:
-        if any(
-            key in container
-            for key in ("content", "text", "body", "author", "sender")
-        ):
-            return container
-
-    return {}
-
-
-def get_room_id(event: dict) -> str:
-    for container in get_containers(event):
-        for key in ("threadId", "thread_id", "roomId", "room_id"):
+        for key in keys:
             value = container.get(key)
-
             if value is not None and str(value).strip():
                 return str(value).strip()
 
     return ""
 
 
-def get_message_id(event: dict, message: dict) -> str:
-    for container in (event, message):
-        for key in ("messageId", "message_id", "id"):
-            value = container.get(key)
+def get_room_id(event: dict) -> str:
+    return get_value(
+        get_containers(event),
+        "threadId",
+        "thread_id",
+        "roomId",
+        "room_id",
+    )
 
-            if value is not None:
-                return str(value)
 
-    return ""
+def get_message_id(event: dict) -> str:
+    return get_value(
+        get_containers(event),
+        "messageId",
+        "message_id",
+    )
 
 
 def get_author(message: dict) -> tuple[str, str]:
-    author = (
-        message.get("author")
-        or message.get("sender")
-        or message.get("user")
-        or message.get("member")
-        or {}
-    )
+    for key in ("author", "sender", "user", "member"):
+        author = message.get(key)
 
-    if not isinstance(author, dict):
-        author = {}
+        if isinstance(author, dict):
+            uid = (
+                author.get("uid")
+                or author.get("userId")
+                or author.get("user_id")
+                or author.get("id")
+                or ""
+            )
 
-    name = (
-        author.get("nickname")
-        or author.get("displayName")
-        or author.get("display_name")
-        or author.get("name")
-        or message.get("nickname")
-        or message.get("username")
-        or "Usuario"
-    )
+            name = (
+                author.get("nickname")
+                or author.get("displayName")
+                or author.get("display_name")
+                or author.get("name")
+                or "Usuario"
+            )
 
-    uid = (
-        author.get("uid")
-        or author.get("userId")
-        or author.get("user_id")
-        or author.get("id")
-        or ""
-    )
+            return str(uid), display_name(name)
 
-    return str(name), str(uid)
+    return "", "Usuario"
 
 
-def normalize(text: str) -> str:
-    text = unicodedata.normalize("NFKD", text.casefold())
+# ============================================================
+# DETECCION DE MENCIONES
+# ============================================================
 
-    return "".join(
-        char for char in text
-        if not unicodedata.combining(char)
-    )
+def get_mentions(message: dict, args: str) -> dict[str, str] | None:
+    """
+    Busca primero menciones verificadas de Anarchy.
 
+    Si no existen, utiliza TODO el texto de args como destinatario.
+    Acepta espacios, fuentes Unicode, kanjis, árabe y otros símbolos.
 
-def get_mentions(message: dict, content: str) -> list[str]:
-    """Obtiene los nombres visibles de usuarios mencionados."""
+    Un nombre escrito no equivale a un UID verificado.
+    """
 
-    names = []
+    for field in ("mentions", "mentionedUsers", "mentioned_users"):
+        mentions = message.get(field)
 
-    for key in ("mentions", "mentionedUsers", "mentioned_users"):
-        entries = message.get(key, [])
+        if isinstance(mentions, dict):
+            mentions = mentions.get("users", [])
 
-        if isinstance(entries, dict):
-            entries = [entries]
-
-        if not isinstance(entries, list):
+        if not isinstance(mentions, list):
             continue
 
-        for entry in entries:
-            if isinstance(entry, dict):
-                name = (
-                    entry.get("nickname")
-                    or entry.get("displayName")
-                    or entry.get("display_name")
-                    or entry.get("name")
-                )
+        for mention in mentions:
+            if isinstance(mention, str):
+                # Una cadena en mentions puede ser un UID nativo.
+                uid = mention.strip()
+                if uid:
+                    return {"uid": uid, "name": "Usuario"}
 
-                if name:
-                    names.append(str(name))
+            if not isinstance(mention, dict):
+                continue
 
-    # También admite menciones escritas como @Usuario.
-    visible_mentions = re.findall(
-        r"@([\w.-]{1,40})",
-        content
+            nested_user = mention.get("user")
+            if isinstance(nested_user, dict):
+                mention = nested_user
+
+            uid = (
+                mention.get("uid")
+                or mention.get("userId")
+                or mention.get("user_id")
+                or mention.get("id")
+                or ""
+            )
+
+            name = (
+                mention.get("nickname")
+                or mention.get("displayName")
+                or mention.get("display_name")
+                or mention.get("name")
+                or ""
+            )
+
+            if uid or name:
+                return {
+                    "uid": str(uid).strip(),
+                    "name": display_name(name or "Usuario"),
+                }
+
+    # No se encontró una mención estructurada.
+    raw = str(args or "").strip()
+
+    if not raw:
+        return None
+
+    # Acepta etiquetas como <@123456> o <@!123456>.
+    tagged = re.fullmatch(r"<@!?([^>]+)>", raw)
+
+    if tagged:
+        uid = tagged.group(1).strip()
+        if uid:
+            return {"uid": uid, "name": "Usuario"}
+
+    # Quita únicamente el @ inicial.
+    if raw.startswith("@"):
+        raw = raw[1:]
+
+    raw = raw.strip()
+
+    if not raw:
+        return None
+
+    # No se utiliza regex \w: se conserva el nombre completo.
+    return {
+        "uid": "",
+        "name": display_name(raw),
+    }
+
+
+# ============================================================
+# CONEXION Y ENVIO A ANARCHY
+# ============================================================
+
+def get_client() -> httpx.AsyncClient:
+    if client is None:
+        raise RuntimeError("El cliente HTTP todavía no está iniciado.")
+    return client
+
+
+async def post_anarchy(
+    thread_id: str,
+    payload: dict,
+) -> tuple[int, dict]:
+    response = await get_client().post(
+        f"{API_BASE}/threads/{thread_id}/messages",
+        json=payload,
+        headers={
+            "Authorization": f"Bot {BOT_TOKEN}",
+            "Content-Type": "application/json",
+        },
     )
 
-    names.extend(visible_mentions)
+    try:
+        data = response.json()
+    except Exception:
+        data = {}
 
-    # Eliminar duplicados.
-    return list(dict.fromkeys(names))
+    return response.status_code, data if isinstance(data, dict) else {}
 
 
-def detect_command(content: str):
-    """Solo acepta comandos que comienzan con /."""
+def extract_sent_message_id(data: dict) -> str:
+    containers = get_containers(data)
 
-    match = re.match(
-        r"^\s*/([a-zA-Z]+)(?:\s+(.*))?$",
-        content,
-        re.DOTALL
+    return get_value(
+        containers,
+        "messageId",
+        "message_id",
+        "id",
     )
 
-    if not match:
-        return None, ""
 
-    return match.group(1).casefold(), (
-        match.group(2) or ""
-    ).strip()
+async def send_message(
+    thread_id: str,
+    content: str,
+    reply_id: str | None = None,
+    buttons: list[dict] | None = None,
+    return_message_id: bool = False,
+):
+    """
+    Envía mensajes a Anarchy.
+
+    Mantiene replyMessageId cuando es válido.
+    Si recibe HTTP 400, prueba versiones progresivamente más limpias.
+    """
+
+    if not thread_id:
+        return None if return_message_id else False
+
+    original = clean_text(content)
+
+    if not original:
+        original = "No hay contenido para mostrar."
+
+    base_payload: dict[str, Any] = {
+        "content": original,
+    }
+
+    if reply_id and str(reply_id).isdigit():
+        base_payload["replyMessageId"] = str(reply_id)
+
+    if buttons:
+        base_payload["buttons"] = buttons
+
+    attempts: list[dict] = [dict(base_payload)]
+
+    # Primer reintento: eliminar caracteres especiales invisibles.
+    cleaned_payload = dict(base_payload)
+    cleaned_payload["content"] = retry_clean_text(original)
+
+    if cleaned_payload != attempts[-1]:
+        attempts.append(cleaned_payload)
+
+    # Segundo reintento: eliminar la referencia al mensaje original.
+    no_reply_payload = dict(cleaned_payload)
+    no_reply_payload.pop("replyMessageId", None)
+
+    if no_reply_payload != attempts[-1]:
+        attempts.append(no_reply_payload)
+
+    # Último intento: texto genérico y sin botones.
+    # Se utiliza únicamente si Anarchy continúa rechazando el contenido.
+    fallback_payload = {
+        "content": "No fue posible mostrar el mensaje original.",
+    }
+
+    if fallback_payload not in attempts:
+        attempts.append(fallback_payload)
+
+    for index, payload in enumerate(attempts):
+        try:
+            status, data = await post_anarchy(thread_id, payload)
+
+            if 200 <= status < 300:
+                message_id = extract_sent_message_id(data)
+
+                if return_message_id:
+                    return message_id or None
+
+                return True
+
+            if status != 400:
+                log.error("Anarchy rechazó el mensaje. HTTP %s", status)
+                break
+
+            log.warning(
+                "Anarchy respondió HTTP 400. Reintentando envío (%s/%s).",
+                index + 1,
+                len(attempts),
+            )
+
+        except httpx.HTTPError as exc:
+            log.error("Error de conexión con Anarchy: %s", type(exc).__name__)
+            break
+
+    return None if return_message_id else False
 
 
 # ============================================================
-# RESPUESTAS AUTOMATICAS DE GRAYA
-# ============================================================
-
-GRAYA_REPLIES = [
-    "¿Alguien me llamó? ¡Graya presente! (｡•̀ᴗ-)✧",
-    "¡Holi! ¿Qué sucede? ¿Me necesitaban?",
-    "¡Aquí estoy! ¿Qué quieres de mí?",
-    "¿Graya? ¡Esa soy yo! ¡No me escondo!",
-    "¡Dime, dime! Estoy escuchando~ (๑˃ᴗ˂)ﻭ",
-    "¡Presente! ¿Qué aventura tenemos hoy?",
-    "¡Ehehe! Me llamaron y vine corriendo~",
-    "¡Holi holi! ¿Qué necesitas, personita? (｡•̀ᴗ-)✧",
-    "¿Sí? ¿Me buscabas? ¡Ya llegué!",
-    "¡Graya al rescate! Bueno... depende de qué necesites. (￣▽￣)"
-]
-
-
-# ============================================================
-# COMANDOS DE AYUDA
+# COMANDOS Y RESPUESTAS
 # ============================================================
 
 INTERACTIONS = {
     "kiss": {
-        "name": "besar",
-        "solo": [
-            "se da un besito a sí mism@ frente al espejo. ¡Muak!",
-            "lanza un beso al aire. ¡Muaaa!",
-            "practica sus mejores besitos. ¡Qué vergüenza!"
+        "aliases": ["kiss", "besar", "beso"],
+        "texts": [
+            "{author} le da un beso a {target}.",
+            "{author} se acerca y besa a {target}.",
+            "{author} le da un tierno beso a {target}.",
         ],
-        "target": [
-            "le da un besito a {target}. ¡Muak! (๑˘ ³˘๑)",
-            "se acerca y besa dulcemente a {target}.",
-            "le roba un besito a {target} y sale corriendo."
-        ]
     },
-
     "spank": {
-        "name": "dar una nalgada",
-        "solo": [
-            "se da una palmada y se ríe de su propia tontería.",
-            "hace una demostración dramática de una nalgada al aire."
+        "aliases": ["spank", "nalguear", "nalgada"],
+        "texts": [
+            "{author} le da una nalgada a {target}.",
+            "{author} sorprende a {target} con una nalgada.",
         ],
-        "target": [
-            "le da una nalgadita juguetona a {target}. ¡POM!",
-            "le da una palmada juguetona a {target} y sale corriendo. (๑>ᴗ<๑)"
-        ]
     },
-
     "lick": {
-        "name": "lamer",
-        "solo": [
-            "saca la lengua y hace una mueca. ¡Bleh! (๑•̀ㅁ•́๑)",
-            "se lame la patita como un gatito."
+        "aliases": ["lick", "lamer"],
+        "texts": [
+            "{author} lame a {target}.",
+            "{author} le da una lamida a {target}.",
         ],
-        "target": [
-            "le da una lamidita a {target}. ¡Qué traviesa!",
-            "sorprende a {target} con una pequeña lamidita. (๑>ᴗ<๑)"
-        ]
     },
-
     "cuddle": {
-        "name": "acurrucarse",
-        "solo": [
-            "se envuelve en una mantita y se acurruca. (っ˘ω˘ς )",
-            "busca un rinconcito calentito para dormir. Zzz~"
+        "aliases": ["cuddle", "acurrucar"],
+        "texts": [
+            "{author} se acurruca junto a {target}.",
+            "{author} se queda abrazado a {target}.",
         ],
-        "target": [
-            "se acurruca junto a {target} buscando calorcito.",
-            "se acomoda cómodamente junto a {target}. (´｡• ᵕ •｡`)"
-        ]
     },
-
     "bite": {
-        "name": "morder",
-        "solo": [
-            "muerde una almohada por aburrimiento. ¡Ñam! (๑•̀ㅁ•́๑)",
-            "enseña sus dientecitos afilados. Grrrr~ "
+        "aliases": ["bite", "morder"],
+        "texts": [
+            "{author} le da un mordisco a {target}.",
+            "{author} muerde suavemente a {target}.",
         ],
-        "target": [
-            "le da un mordisquito juguetón a {target}. ¡Brr!",
-            "muerde suavemente a {target} y se esconde."
-        ]
     },
-
     "cheeks": {
-        "name": "pellizcar mejillas",
-        "solo": [
-            "se pellizca las mejillas hasta hacer un puchero. (｡•́︿•̀｡)",
-            "se estira las mejillas frente al espejo."
+        "aliases": ["cheeks", "cachetes"],
+        "texts": [
+            "{author} le pellizca los cachetes a {target}.",
+            "{author} acaricia los cachetes de {target}.",
         ],
-        "target": [
-            "le pellizca suavemente las mejillas a {target}. ¡Qué ternura!",
-            "toma las mejillas de {target} y las estira juguetonamente. (｡•̀ᴗ-)✧"
-        ]
     },
-
     "feed": {
-        "name": "dar de comer",
-        "solo": [
-            "se prepara un bocadito delicioso. ¡Ñam ñam! (๑´ڡ`๑)",
-            "come felizmente su comida favorita."
+        "aliases": ["feed", "alimentar"],
+        "texts": [
+            "{author} le ofrece comida a {target}.",
+            "{author} alimenta a {target}.",
         ],
-        "target": [
-            "le ofrece un bocadito a {target}. ¡Abre la boquita!",
-            "alimenta cuidadosamente a {target}."
-        ]
     },
-
     "handhold": {
-        "name": "tomar de la mano",
-        "solo": [
-            "junta sus manitas y se pone nervios@.",
-            "extiende su mano esperando compañía."
+        "aliases": ["handhold", "tomarmano", "mano"],
+        "texts": [
+            "{author} toma la mano de {target}.",
+            "{author} entrelaza su mano con la de {target}.",
         ],
-        "target": [
-            "toma suavemente la mano de {target}.",
-            "entrelaza sus dedos con los de {target}."
-        ]
     },
-
     "hug": {
-        "name": "abrazar",
-        "solo": [
-            "se abraza a sí mism@ con mucho cariño. (っ´▽｀)っ",
-            "se da un abrazo calentito. ¡Todo estará bien!"
+        "aliases": ["hug", "abrazar", "abrazo"],
+        "texts": [
+            "{author} abraza a {target}.",
+            "{author} le da un fuerte abrazo a {target}.",
         ],
-        "target": [
-            "abraza fuertemente a {target}. ¡Achuchón!",
-            "corre hacia {target} y le da un abrazo enorme."
-        ]
     },
-
     "kick": {
-        "name": "patear",
-        "solo": [
-            "lanza una patadita al aire. ¡Hia! (ง •̀_•́)ง",
-            "practica sus patadas de combate. ¡Uno, dos! (๑•̀ㅂ•́)و"
+        "aliases": ["kick", "patear", "patada"],
+        "texts": [
+            "{author} le da una patada a {target}.",
+            "{author} intenta darle una patada a {target}.",
         ],
-        "target": [
-            "le da una patadita juguetona a {target}. ¡HIA!",
-            "lanza una patadita hacia {target} y posa orgullosamente. (￣▽￣)"
-        ]
     },
-
     "pat": {
-        "name": "acariciar la cabeza",
-        "solo": [
-            "se acaricia la cabecita y ronronea. Mrrp~ (ฅ'ω'ฅ)",
-            "se da unas palmaditas en la cabeza."
+        "aliases": ["pat", "acariciar", "caricia"],
+        "texts": [
+            "{author} acaricia la cabeza de {target}.",
+            "{author} le da unas palmaditas a {target}.",
         ],
-        "target": [
-            "acaricia suavemente la cabeza de {target}.",
-            "le da unas palmaditas cariñosas a {target}."
-        ]
     },
-
     "tickle": {
-        "name": "hacer cosquillas",
-        "solo": [
-            "se hace cosquillas y termina riéndose sol@.",
-            "se retuerce de risa por recordar un meme."
+        "aliases": ["tickle", "cosquillas"],
+        "texts": [
+            "{author} le hace cosquillas a {target}.",
+            "{author} intenta hacer reír a {target} con cosquillas.",
         ],
-        "target": [
-            "le hace cosquillas a {target}. ¡No te escapes!",
-            "ataca los costados de {target} con cosquillas."
-        ]
     },
-
     "cry": {
-        "name": "llorar",
-        "solo": [
-            "se sienta en un rincón y llora dramáticamente. (╥﹏╥)",
-            "se seca las lágrimas con sus manitas. (｡•́︿•̀｡)"
+        "aliases": ["cry", "llorar"],
+        "texts": [
+            "{author} comienza a llorar.",
+            "{author} no puede contener las lágrimas.",
         ],
-        "target": [
-            "llora frente a {target} buscando consuelo. (╥﹏╥)",
-            "se acerca a {target} con los ojitos llenos de lágrimas."
-        ]
     },
-
     "dance": {
-        "name": "bailar",
-        "solo": [
-            "comienza a bailar alegremente. ¡Mueve los pies!",
-            "hace un bailecito improvisado. ¡Ta-dá! (ﾉ◕ヮ◕)ﾉ*:･ﾟ✧"
+        "aliases": ["dance", "bailar"],
+        "texts": [
+            "{author} comienza a bailar.",
+            "{author} se pone a bailar alegremente.",
         ],
-        "target": [
-            "invita a {target} a bailar. ¡Que empiece la música! ヽ(>∀<☆)ノ",
-            "baila alegremente junto a {target}."
-        ]
     },
-
     "pout": {
-        "name": "hacer puchero",
-        "solo": [
-            "infla sus mejillas y hace un puchero. ",
-            "cruza los brazos y hace una carita adorable. (￣^￣)"
+        "aliases": ["pout", "puchero"],
+        "texts": [
+            "{author} hace un puchero.",
+            "{author} cruza los brazos y hace un puchero.",
         ],
-        "target": [
-            "hace un puchero frente a {target}. ¡Mírame!",
-            "infla sus mejillas mirando a {target}."
-        ]
     },
-
     "wag": {
-        "name": "mover la colita",
-        "solo": [
-            "mueve la colita de felicidad. ¡Wag wag! ฅ(＾・ω・＾ฅ)",
-            "agita su colita emocionad@. "
+        "aliases": ["wag", "cola"],
+        "texts": [
+            "{author} mueve la cola alegremente.",
+            "{author} no puede dejar de mover la cola.",
         ],
-        "target": [
-            "mueve alegremente la colita al ver a {target}. ฅ(＾・ω・＾ฅ)",
-            "agita su colita frente a {target}. ¡Qué emoción!"
-        ]
     },
-
     "blush": {
-        "name": "sonrojarse",
-        "solo": [
-            "se sonroja y esconde su carita. (⁄ ⁄•⁄ω⁄•⁄ ⁄)",
-            "sus mejillas se ponen rojitas de vergüenza."
+        "aliases": ["blush", "sonrojar"],
+        "texts": [
+            "{author} se sonroja.",
+            "{author} intenta ocultar su sonrojo.",
         ],
-        "target": [
-            "se sonroja muchísimo al mirar a {target}. ",
-            "se tapa la carita al estar cerca de {target}. (〃▽〃)"
-        ]
     },
-
     "happy": {
-        "name": "estar feliz",
-        "solo": [
-            "da pequeños saltitos de felicidad. ¡Yay! ",
-            "sonríe de oreja a oreja. ¡Hoy es un gran día!",
-            "celebra dando vueltas de alegría. (ﾉ◕ヮ◕)ﾉ*:･ﾟ✧"
+        "aliases": ["happy", "feliz"],
+        "texts": [
+            "{author} se siente muy feliz.",
+            "{author} sonríe con alegría.",
         ],
-        "target": [
-            "se alegra muchísimo de estar con {target}.",
-            "sonríe felizmente junto a {target}. ヽ(>∀<☆)ノ"
-        ]
-    }
+    },
 }
 
 
+COMMANDS = {}
+
+for action, information in INTERACTIONS.items():
+    for alias in information["aliases"]:
+        COMMANDS[alias] = action
+
+
+def get_command(content: str) -> tuple[str, str] | None:
+    match = re.match(
+        r"^\s*/([^\s]+)(?:\s+(.*))?$",
+        content,
+        flags=re.DOTALL,
+    )
+
+    if not match:
+        return None
+
+    command = match.group(1).casefold()
+    args = match.group(2) or ""
+
+    return command, args
+
+
+def make_interaction_text(
+    action: str,
+    author: str,
+    target: str | None = None,
+) -> str:
+    template = random.choice(INTERACTIONS[action]["texts"])
+
+    return clean_text(
+        template.format(
+            author=display_name(author),
+            target=display_name(target) if target else "",
+        )
+    )
+
+
 def get_help() -> str:
-    lines = [
-        "✦ GRAYA — LISTA DE COMANDOS ✦",
-        "",
-        "GENERAL",
-        "/help — Mostrar todos los comandos.",
-        "/ayuda — Mostrar todos los comandos.",
-        "",
-        "INTERACCIONES",
+    return (
+        "GRAYA - COMANDOS\n\n"
+        "Interacciones:\n"
+        "/kiss - Besar\n"
+        "/spank - Dar una nalgada\n"
+        "/lick - Lamer\n"
+        "/cuddle - Acurrucarse\n"
+        "/bite - Morder\n"
+        "/cheeks - Acariciar los cachetes\n"
+        "/feed - Alimentar\n"
+        "/handhold - Tomar de la mano\n"
+        "/hug - Abrazar\n"
+        "/kick - Dar una patada\n"
+        "/pat - Acariciar\n"
+        "/tickle - Hacer cosquillas\n"
+        "/cry - Llorar\n"
+        "/dance - Bailar\n"
+        "/pout - Hacer un puchero\n"
+        "/wag - Mover la cola\n"
+        "/blush - Sonrojarse\n"
+        "/happy - Estar feliz\n\n"
+        "También puedes usar /ayuda."
+    )
+
+
+# ============================================================
+# SOLICITUDES DE INTERACCION
+# ============================================================
+
+def clean_pending():
+    now = time.monotonic()
+
+    for key, session in list(pending_interactions.items()):
+        if session.get("expires_at", 0) <= now:
+            pending_interactions.pop(key, None)
+
+    while len(pending_interactions) > MAX_PENDING:
+        oldest = min(
+            pending_interactions,
+            key=lambda key: pending_interactions[key].get("created_at", 0),
+        )
+        pending_interactions.pop(oldest, None)
+
+
+async def create_interaction_request(
+    room_id: str,
+    message: dict,
+    source_message_id: str,
+    author_uid: str,
+    author_name: str,
+    target: dict,
+    action: str,
+):
+    target_uid = str(target.get("uid") or "").strip()
+    target_name = display_name(target.get("name"))
+
+    # Sin UID no existe una forma segura de verificar quién pulsa el botón.
+    if not target_uid:
+        await send_message(
+            room_id,
+            (
+                f"No puedo verificar la cuenta de {target_name}. "
+                "Para enviar una solicitud, utiliza una mención real de Anarchy "
+                "o una etiqueta de usuario con su ID."
+            ),
+            reply_id=source_message_id,
+        )
+        return
+
+    response_text = make_interaction_text(
+        action,
+        author_name,
+        target_name,
+    )
+
+    buttons = [
+        {"id": "social_accept", "label": "ACEPTAR"},
+        {"id": "social_reject", "label": "RECHAZAR"},
     ]
 
-    for command, data in INTERACTIONS.items():
-        lines.append(
-            f"/{command} — {data['name']}."
+    prompt = (
+        f"{author_name} quiere realizar la interacción "
+        f"'{action}' contigo, {target_name}. "
+        "¿Aceptas?"
+    )
+
+    prompt_id = await send_message(
+        room_id,
+        prompt,
+        reply_id=source_message_id,
+        buttons=buttons,
+        return_message_id=True,
+    )
+
+    if not prompt_id:
+        await send_message(
+            room_id,
+            "No pude publicar la solicitud de interacción.",
+            reply_id=source_message_id,
+        )
+        return
+
+    clean_pending()
+
+    pending_interactions[(room_id, str(prompt_id))] = {
+        "author_uid": str(author_uid),
+        "author_name": display_name(author_name),
+        "target_uid": target_uid,
+        "target_name": target_name,
+        "action": action,
+        "response": response_text,
+        "created_at": time.monotonic(),
+        "expires_at": time.monotonic() + PENDING_TTL,
+    }
+
+
+def get_interaction_actor(event: dict) -> str:
+    """
+    Solo acepta la identidad de user.uid del evento de interacción.
+    No utiliza author, nickname ni un ID genérico para autorizar.
+    """
+    for container in get_containers(event):
+        user = container.get("user")
+
+        if isinstance(user, dict):
+            uid = user.get("uid") or user.get("userId")
+            if uid:
+                return str(uid).strip()
+
+    return ""
+
+
+async def handle_interaction(event: dict):
+    containers = get_containers(event)
+
+    room_id = get_room_id(event)
+    message_id = get_message_id(event)
+
+    button_id = get_value(
+        containers,
+        "buttonId",
+        "button_id",
+    )
+
+    if not room_id or not message_id:
+        return
+
+    key = (room_id, message_id)
+    session = pending_interactions.get(key)
+
+    if not session:
+        return
+
+    if session.get("expires_at", 0) <= time.monotonic():
+        pending_interactions.pop(key, None)
+        return
+
+    actor_uid = get_interaction_actor(event)
+
+    # Solamente el destinatario original puede decidir.
+    if not actor_uid or actor_uid != session["target_uid"]:
+        log.warning(
+            "Se ignoró una interacción pulsada por una cuenta no autorizada."
+        )
+        return
+
+    if button_id not in {"social_accept", "social_reject"}:
+        return
+
+    # Se consume antes de enviar la respuesta para evitar duplicados.
+    pending_interactions.pop(key, None)
+
+    if button_id == "social_accept":
+        result = session["response"]
+    else:
+        result = (
+            f"{session['target_name']} rechazó la interacción de "
+            f"{session['author_name']}."
         )
 
-    lines.extend([
-        "",
-        "Puedes utilizar los comandos con una mención:",
-        "/hug @Usuario",
-        "",
-        "También puedes utilizarlos sin mencionar a nadie.",
-        "",
-        "¡Diviértete con Graya! (｡•̀ᴗ-)✧"
-    ])
-
-    return "\n".join(lines)
+    await send_message(
+        room_id,
+        result,
+        reply_id=message_id,
+    )
 
 
 # ============================================================
@@ -651,15 +783,15 @@ def get_help() -> str:
 # ============================================================
 
 async def process_message(event: dict):
-
     containers = get_containers(event)
 
-    event_types = [
-        str(container.get("type", "")).casefold()
-        for container in containers
-    ]
+    event_type = get_value(containers, "type").casefold()
 
-    valid_types = {
+    if event_type == "interaction":
+        await handle_interaction(event)
+        return
+
+    if event_type not in {
         "message",
         "message.created",
         "message_create",
@@ -668,129 +800,170 @@ async def process_message(event: dict):
         "chat.message.create",
         "chat.message.created",
         "message.received",
-        "chat.message.received"
-    }
-
-    if not any(
-        event_type in valid_types
-        for event_type in event_types
-    ):
+        "chat.message.received",
+    }:
         return
 
+    room_id = get_room_id(event)
     message = get_message_data(event)
+
+    if not room_id:
+        return
+
+    author_uid, author_name = get_author(message)
+
+    if not author_uid:
+        return
+
+    if message.get("isBot") is True:
+        return
 
     content = str(
         message.get("content")
         or message.get("text")
         or message.get("body")
         or ""
-    ).strip()
+    )
 
-    if not content:
+    if not content.strip():
         return
 
-    room_id = get_room_id(event)
+    source_message_id = get_message_id(event)
 
-    if not room_id:
-        log.warning("Evento recibido sin thread_id.")
-        return
+    # Comandos.
+    command_data = get_command(content)
 
-    message_id = get_message_id(event, message)
+    if command_data:
+        command, args = command_data
 
-    author_name, author_uid = get_author(message)
-
-    # Evitar que el bot responda a sus propios mensajes.
-    for container in containers:
-        if container.get("isBot") is True:
-            return
-
-    # --------------------------------------------------------
-    # COMANDOS
-    # --------------------------------------------------------
-
-    command, args = detect_command(content)
-
-    if command:
-
-        if command in ("help", "ayuda"):
+        if command in {"help", "ayuda"}:
             await send_message(
                 room_id,
                 get_help(),
-                message_id
+                reply_id=source_message_id,
             )
             return
 
-        if command in INTERACTIONS:
+        action = COMMANDS.get(command)
 
-            targets = get_mentions(message, args)
-
-            # Evitar utilizar el nombre de un usuario que no fue
-            # mencionado como destinatario.
-            target = targets[0] if targets else None
-
-            action = INTERACTIONS[command]
+        if action:
+            target = get_mentions(message, args)
 
             if target:
-                response = random.choice(
-                    action["target"]
-                ).format(target=target)
-
-            else:
-                response = random.choice(
-                    action["solo"]
+                await create_interaction_request(
+                    room_id=room_id,
+                    message=message,
+                    source_message_id=source_message_id,
+                    author_uid=author_uid,
+                    author_name=author_name,
+                    target=target,
+                    action=action,
                 )
+                return
+
+            # Sin destinatario, la acción se ejecuta directamente.
+            response = make_interaction_text(
+                action,
+                author_name,
+            )
 
             await send_message(
                 room_id,
-                f"**{author_name}** {response}",
-                message_id
+                response,
+                reply_id=source_message_id,
             )
             return
 
-        # No existen otros comandos.
+    # Respuesta automática cuando mencionan a Graya.
+    normalized = content.casefold()
+
+    if re.search(r"(?<!\w)graya(?!\w)", normalized):
         await send_message(
             room_id,
-            "No conozco ese comando. Usa /help para ver los disponibles. (｡•́︿•̀｡)",
-            message_id
-        )
-        return
-
-    # --------------------------------------------------------
-    # DETECCION AUTOMATICA DEL NOMBRE GRAYA
-    # --------------------------------------------------------
-
-    normalized_content = normalize(content)
-
-    # Detectar Graya, incluso con mayúsculas o acentos.
-    if re.search(
-        r"(?<!\w)graya(?!\w)",
-        normalized_content
-    ):
-
-        response = random.choice(GRAYA_REPLIES)
-
-        await send_message(
-            room_id,
-            response,
-            message_id
+            f"Hola, {author_name}. Soy Graya. ¿En qué puedo ayudarte?",
+            reply_id=source_message_id,
         )
 
 
 # ============================================================
-# WEBHOOK
+# SEGURIDAD DEL WEBHOOK
 # ============================================================
+
+def verify_signature(
+    raw: bytes,
+    timestamp: str,
+    signature: str,
+) -> bool:
+    if not WEBHOOK_SECRET or not raw or not timestamp or not signature:
+        return False
+
+    if not timestamp.isascii() or not timestamp.isdigit():
+        return False
+
+    try:
+        stamp = int(timestamp)
+    except ValueError:
+        return False
+
+    if abs(time.time() - stamp) > SIGNATURE_TOLERANCE:
+        return False
+
+    supplied = signature.strip()
+
+    if supplied.startswith("v1="):
+        supplied = supplied[3:]
+
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", supplied):
+        return False
+
+    expected = hmac.new(
+        WEBHOOK_SECRET.encode("utf-8"),
+        timestamp.encode("ascii") + b"." + raw,
+        hashlib.sha256,
+    ).hexdigest()
+
+    return hmac.compare_digest(expected, supplied.lower())
+
+
+# ============================================================
+# FASTAPI
+# ============================================================
+
+@app.on_event("startup")
+async def startup():
+    global client
+
+    if not BOT_TOKEN:
+        log.warning("ANARCHY_BOT_TOKEN no está configurado.")
+
+    if not WEBHOOK_SECRET:
+        log.warning("ANARCHY_WEBHOOK_SECRET no está configurado.")
+
+    client = httpx.AsyncClient(
+        timeout=httpx.Timeout(15.0),
+        follow_redirects=False,
+    )
+
+
+@app.on_event("shutdown")
+async def shutdown():
+    global client
+
+    if client is not None:
+        await client.aclose()
+        client = None
+
 
 @app.get("/")
 async def root():
     return {
-        "name": BOT_NAME,
-        "status": "online"
+        "name": "Graya",
+        "status": "online",
     }
 
 
 @app.head("/")
 async def root_head():
-    from fastapi import Response
     return Response(status_code=200)
 
 
@@ -798,115 +971,103 @@ async def root_head():
 async def health():
     return {
         "ok": True,
-        "bot": BOT_NAME,
-        "status": "online"
+        "bot": "Graya",
+        "status": "online",
     }
 
 
-@app.post("/webhook")
-async def webhook(request: Request):
+@app.head("/health")
+async def health_head():
+    return Response(status_code=200)
 
+
+async def receive_webhook(request: Request):
     if not WEBHOOK_SECRET:
         raise HTTPException(
             status_code=503,
-            detail="Webhook secret not configured."
+            detail="Webhook secret no configurado.",
         )
 
     chunks = []
-    total_size = 0
+    total = 0
 
-    # Leer el cuerpo sin modificarlo para verificar la firma.
     async for chunk in request.stream():
+        total += len(chunk)
 
-        total_size += len(chunk)
-
-        if total_size > MAX_BODY_SIZE:
+        if total > MAX_BODY_SIZE:
             raise HTTPException(
                 status_code=413,
-                detail="Webhook payload too large."
+                detail="Webhook demasiado grande.",
             )
 
         chunks.append(chunk)
 
-    raw_body = b"".join(chunks)
+    raw = b"".join(chunks)
 
     timestamp = request.headers.get(
-        "X-Anarchy-Bot-Timestamp", ""
+        "X-Anarchy-Bot-Timestamp",
+        "",
     )
 
     signature = request.headers.get(
-        "X-Anarchy-Bot-Signature", ""
+        "X-Anarchy-Bot-Signature",
+        "",
     )
 
-    if not verify_signature(
-        raw_body,
-        timestamp,
-        signature
-    ):
+    if not verify_signature(raw, timestamp, signature):
         raise HTTPException(
             status_code=401,
-            detail="Invalid webhook signature."
+            detail="Firma del webhook inválida.",
         )
 
     try:
-        event = json.loads(raw_body)
-
+        event = json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise HTTPException(
             status_code=400,
-            detail="Invalid JSON."
+            detail="JSON inválido.",
         )
 
     if not isinstance(event, dict):
         raise HTTPException(
             status_code=400,
-            detail="Invalid event."
+            detail="El evento debe ser un objeto JSON.",
         )
 
-    # Identificador para evitar procesar dos veces
-    # el mismo evento recibido.
-    event_id = (
-        event.get("eventId")
-        or event.get("id")
-        or hashlib.sha256(raw_body).hexdigest()
+    event_id = get_value(
+        get_containers(event),
+        "eventId",
+        "event_id",
     )
 
-    event_id = str(event_id)
+    if not event_id:
+        event_id = hashlib.sha256(raw).hexdigest()
 
     now = time.monotonic()
 
-    # Eliminar eventos antiguos.
-    while seen_events:
-        first_key = next(iter(seen_events))
-
-        if now - seen_events[first_key] <= 900:
-            break
-
-        seen_events.popitem(last=False)
+    # Limpieza de eventos duplicados antiguos.
+    for key, created in list(seen_events.items()):
+        if now - created > 900:
+            seen_events.pop(key, None)
 
     if event_id in seen_events:
-        return {
-            "ok": True,
-            "duplicate": True
-        }
+        return {"ok": True, "duplicate": True}
 
     seen_events[event_id] = now
 
-    while len(seen_events) > MAX_SEEN_EVENTS:
-        seen_events.popitem(last=False)
-
-    # Procesar el evento después de verificar su firma.
     try:
         await process_message(event)
-
     except Exception:
-        log.exception(
-            "Error procesando un evento de Anarchy."
-        )
+        log.exception("Error procesando un evento de Anarchy.")
 
     return {"ok": True}
 
 
+@app.post("/webhook")
+async def webhook(request: Request):
+    return await receive_webhook(request)
+
+
 @app.post("/")
 async def webhook_root(request: Request):
-    return await webhook(request)
+    return await receive_webhook(request)
