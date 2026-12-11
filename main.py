@@ -198,9 +198,10 @@ def get_author(message: dict, event: dict | None = None) -> tuple[str, str]:
         containers.extend(get_containers(event))
 
     author_keys = (
-        "author", "sender", "user", "member",
-        "from", "participant", "account",
-    )
+    "author", "sender", "user", "member",
+    "from", "participant", "account",
+    "host", "owner", "leader", "creator",
+)
 
     for container in containers:
         for key in author_keys:
