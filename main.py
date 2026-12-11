@@ -153,9 +153,6 @@ async def send_message(
 
     body = {"content": content}
 
-    if reply_id and str(reply_id).isdigit():
-        body["replyMessageId"] = str(reply_id)
-
     url = (
         f"{API_BASE}/threads/"
         f"{quote(str(thread_id), safe='')}/messages"
