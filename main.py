@@ -55,7 +55,7 @@ log = logging.getLogger("graya")
 # --------------------------------------------------------------------------- #
 # Textos
 # --------------------------------------------------------------------------- #
-# Frases al escribir el nombre del bot ({a} = autor en negrita).
+# Frases al escribir el nombre del bot ({a} = autor).
 GREETINGS = [
     "¡Hola, {a}! Qué alegría verte por aquí 💜",
     "¡Presente! Gracias por llamarme, {a} 🐾",
@@ -252,30 +252,30 @@ class AnarchyClient:
         except Exception:
             log.exception("No se pudo consultar /me")
 
-         async def send(self, thread_id: str, content: str, *, buttons: Optional[list] = None,
-                     reply_to: Optional[str] = None) -> Optional[dict]:
-          content = mentions.strip_unprintable(content, keep_newlines=True)[:2000].strip()
-          if not content:
-              log.warning("Mensaje vacío tras limpiar caracteres; no se envía.")
-              return None
-          body: dict[str, Any] = {"content": content}
-          if buttons:
-              body["buttons"] = buttons
-          if reply_to:
-              body["replyMessageId"] = str(reply_to)
-          resp = await self._request(
-              "POST", f"/threads/{thread_id}/messages", body=body,
-              headers={"Idempotency-Key": uuid.uuid4().hex},
-          )
-          data = self._json(resp)
-          if resp.status_code >= 400:
-              log.warning(
-                  "No se pudo enviar (HTTP %s) error=%s message=%s field=%s content=%r",
-                  resp.status_code, data.get("anarchy:error"), data.get("anarchy:message"),
-                  data.get("anarchy:field"), content,
-              )
-              return None
-          return data.get("message")
+    async def send(self, thread_id: str, content: str, *, buttons: Optional[list] = None,
+                   reply_to: Optional[str] = None) -> Optional[dict]:
+        content = mentions.strip_unprintable(content, keep_newlines=True)[:2000].strip()
+        if not content:
+            log.warning("Mensaje vacío tras limpiar caracteres; no se envía.")
+            return None
+        body: dict[str, Any] = {"content": content}
+        if buttons:
+            body["buttons"] = buttons
+        if reply_to:
+            body["replyMessageId"] = str(reply_to)
+        resp = await self._request(
+            "POST", f"/threads/{thread_id}/messages", body=body,
+            headers={"Idempotency-Key": uuid.uuid4().hex},
+        )
+        data = self._json(resp)
+        if resp.status_code >= 400:
+            log.warning(
+                "No se pudo enviar (HTTP %s) error=%s message=%s field=%s content=%r",
+                resp.status_code, data.get("anarchy:error"), data.get("anarchy:message"),
+                data.get("anarchy:field"), content,
+            )
+            return None
+        return data.get("message")
 
     async def get_message(self, thread_id: str, message_id: str) -> Optional[dict]:
         resp = await self._request("GET", f"/threads/{thread_id}/messages/{message_id}")
