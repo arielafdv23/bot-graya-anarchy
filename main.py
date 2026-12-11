@@ -137,7 +137,13 @@ async def send_message(
     if not client or not BOT_TOKEN or not thread_id:
         return False
 
-    content = str(content).strip()
+     # Limpiar caracteres invisibles o de formato de menciones que Anarchy rechaza con 400
+    content = "".join(
+        ch for ch in str(content)
+        if ch in ("\n", "\t") or ord(ch) >= 32
+    )
+    content = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]", "", content)
+    content = content.replace("@", "").strip()
 
     if not content:
         return False
