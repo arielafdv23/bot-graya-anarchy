@@ -869,11 +869,6 @@ async def process_message(event: dict):
 
     author_uid, author_name = get_author(message, event)
 
-    # Se permite procesar comandos de un autor cuyo webhook no incluya UID.
-    # Las acciones que requieren consentimiento siguen exigiendo UID verificable.
-    if not author_uid and author_name == "Usuario":
-        return
-
     if message.get("isBot") is True:
         return
 
