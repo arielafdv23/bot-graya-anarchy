@@ -12,6 +12,11 @@ Orden de identificación del destinatario:
 
 Si hay ambigüedad (varias personas distintas mencionadas, UID inválido o
 mensaje citado ilegible) se devuelve un estado de error y NO se adivina nada.
+
+Los nombres visibles se limpian de forma estricta (sin marcas combinadas, sin
+símbolos raros) para que la API de Anarchy no rechace el mensaje, y NUNCA
+quedan vacíos: si el nickname era solo decoración se usa un nombre de respaldo
+basado en el UID.
 """
 from __future__ import annotations
 
@@ -34,6 +39,11 @@ BOLD_CLOSE = ""
 # algunas APIs rechazan. Ponlo en True si compruebas que Anarchy los acepta.
 ALLOW_EMOJI = False
 
+# False = en los NOMBRES solo se conservan letras latinas, dígitos, espacios y
+# . _ - ' (los nicknames en árabe, chino, etc. pasan al nombre de respaldo).
+# Ponlo en True si compruebas que Anarchy acepta otros alfabetos.
+ALLOW_NON_LATIN_NAMES = False
+
 # Estados de la resolución
 OK = "ok"                  # destinatario identificado sin dudas
 NONE = "none"              # no hay mención ni reply
@@ -55,8 +65,9 @@ class Person:
 
     @property
     def tag(self) -> str:
-        """Nombre visible real (con el formato de BOLD_OPEN/BOLD_CLOSE)."""
-        return f"{BOLD_OPEN}{clean_name(self.name)}{BOLD_CLOSE}"
+        """Nombre visible (con el formato de BOLD_OPEN/BOLD_CLOSE). Nunca vacío."""
+        name = clean_name(self.name) or fallback_name(self.uid)
+        return f"{BOLD_OPEN}{name}{BOLD_CLOSE}"
 
 
 @dataclass(frozen=True)
@@ -71,7 +82,7 @@ FetchMessage = Callable[[str, str], Awaitable[Optional[dict]]]
 
 
 # --------------------------------------------------------------------------- #
-# Utilidades
+# Utilidades de limpieza
 # --------------------------------------------------------------------------- #
 _INVISIBLE_CODEPOINTS = {
     0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180E, 0x2800,
@@ -81,9 +92,10 @@ _INVISIBLE_CODEPOINTS = {
 
 def strip_unprintable(text: Any, *, keep_newlines: bool = False) -> str:
     """
-    Quita caracteres de control, invisibles y símbolos raros que la API de
-    Anarchy puede rechazar. Normaliza con NFKC (los nicknames "decorados" con
-    letras matemáticas o de ancho completo pasan a letras normales).
+    Quita caracteres de control, invisibles, marcas diacríticas combinadas
+    (Mn/Mc/Me) y símbolos raros que la API de Anarchy puede rechazar.
+    Normaliza con NFKC: las letras acentuadas normales (á, ñ, ü) se conservan
+    y los nicknames "decorados" con letras matemáticas pasan a letras normales.
     """
     if not isinstance(text, str):
         return ""
@@ -98,12 +110,14 @@ def strip_unprintable(text: Any, *, keep_newlines: bool = False) -> str:
             continue
         cp = ord(ch)
         cat = unicodedata.category(ch)
-        if cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") or cp in _INVISIBLE_CODEPOINTS:
+        if cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp", "Mn", "Mc", "Me"):
+            continue
+        if cp in _INVISIBLE_CODEPOINTS:
             continue
         if cat == "Zs":
             out.append(" ")
             continue
-        if not ALLOW_EMOJI and (cp > 0xFFFF or 0xFE00 <= cp <= 0xFE0F):
+        if not ALLOW_EMOJI and cp > 0xFFFF:
             continue
         out.append(ch)
     result = "".join(out)
@@ -114,11 +128,43 @@ def strip_unprintable(text: Any, *, keep_newlines: bool = False) -> str:
     return result.strip()
 
 
+def fallback_name(uid: Any) -> str:
+    """Nombre de respaldo seguro, basado en los primeros caracteres del UID."""
+    raw = re.sub(r"[^0-9a-zA-Z]", "", str(uid or ""))[:4]
+    return f"Usuario {raw}" if raw else "Usuario"
+
+
+def _safe_name_char(ch: str) -> str:
+    """Devuelve el carácter permitido para un nombre, su versión sin marcas, o ''."""
+    if ch in " ._-'":
+        return ch
+    if ch.isascii():
+        return ch if ch.isalnum() else ""
+    # Letras latinas acentuadas del bloque Latin-1 (á é ñ ü ø î ...), sin × ni ÷
+    if "\u00c0" <= ch <= "\u00ff" and ch not in "\u00d7\u00f7":
+        return ch
+    # Otras letras latinas con marcas (Ĩ, Ÿ, ...): se reduce a la letra base ASCII
+    base = "".join(
+        c for c in unicodedata.normalize("NFKD", ch) if not unicodedata.category(c).startswith("M")
+    )
+    if base and all(c.isascii() and c.isalnum() for c in base):
+        return base
+    if ALLOW_NON_LATIN_NAMES and ch.isalnum():
+        return ch
+    return ""
+
+
 def clean_name(name: Any) -> str:
-    """Limpia un nombre visible para insertarlo en un mensaje."""
+    """
+    Limpia un nombre visible: sin marcas combinadas, sin símbolos raros, solo
+    letras, dígitos, espacios y . _ - '. Puede devolver "" (el que llama debe
+    usar `fallback_name`); `make_person` y `Person.tag` ya lo hacen.
+    """
     name = strip_unprintable(name)
-    name = re.sub(r"[*\[\]]", "", name)  # evita choques con negritas/etiquetas
-    name = re.sub(r"\s+", " ", name).strip()
+    name = "".join(_safe_name_char(ch) for ch in name)
+    name = re.sub(r"\s+", " ", name).strip(" ._-'")
+    if not any(c.isalnum() for c in name):
+        return ""
     return name[:64]
 
 
@@ -147,11 +193,12 @@ def remember(uid: Any, name: Any) -> None:
         _NAME_CACHE.popitem(last=False)
 
 
-def make_person(uid: Any, name: Any, fallback_name: Any = None) -> Optional[Person]:
+def make_person(uid: Any, name: Any, fallback_text: Any = None) -> Optional[Person]:
     """
-    Construye una Person validando el UID. Orden para el nombre:
-    1) el que trae el evento, 2) caché por UID exacto, 3) fallback (no se cachea).
-    Sin nombre real -> None.
+    Construye una Person validando el UID (UID inválido -> None). El nombre
+    sale, en este orden, de: 1) el del evento ya limpiado, 2) la caché por UID
+    exacto, 3) `fallback_text` (no se cachea), 4) un nombre seguro basado en el
+    UID. Así el nombre NUNCA queda vacío.
     """
     norm = normalize_uid(uid)
     if not norm:
@@ -160,9 +207,7 @@ def make_person(uid: Any, name: Any, fallback_name: Any = None) -> Optional[Pers
     if nm:
         remember(norm, nm)
     else:
-        nm = _NAME_CACHE.get(norm, "") or clean_name(fallback_name)
-    if not nm:
-        return None
+        nm = _NAME_CACHE.get(norm, "") or clean_name(fallback_text) or fallback_name(norm)
     return Person(uid=norm, name=nm)
 
 
@@ -219,19 +264,19 @@ def _name_from_text(content: Any) -> str:
 
 def _person_from_mention(entry: Any, content: Any = "") -> Optional[Person]:
     """
-    Interpreta una entrada de `message.mentions` (formato no documentado: se
-    aceptan `{uid, nickname}`, `{user: {...}}`, otras claves comunes o un UID
-    suelto). Si trae un UID válido pero sin nombre, usa la caché por UID y, en
-    último caso, el texto del mensaje. Si no hay forma, devuelve None.
+    Interpreta una entrada de `message.mentions` o un autor (formato no
+    documentado: se aceptan `{uid, nickname}`, `{user: {...}}`, otras claves
+    comunes o un UID suelto). Con UID válido siempre devuelve una Person; si no
+    hay nombre usable, usa la caché, el texto del mensaje o un respaldo por UID.
     """
     uid, name = _extract_uid_name(entry)
     norm = normalize_uid(uid)
     if norm is None:
         log.warning("Mención sin UID válido; entrada cruda: %r", entry)
         return None
-    person = make_person(norm, name, fallback_name=_name_from_text(content) if content else None)
-    if person is None:
-        log.warning("Mención con UID %s sin nombre visible; entrada cruda: %r", norm, entry)
+    person = make_person(norm, name, fallback_text=_name_from_text(content) if content else None)
+    if person is not None and not clean_name(name) and person.name == fallback_name(norm):
+        log.warning("UID %s sin nombre usable (%r); se usa %r", norm, name, person.name)
     return person
 
 
