@@ -15,7 +15,9 @@ mensaje citado ilegible) se devuelve un estado de error y NO se adivina nada.
 """
 from __future__ import annotations
 
+import logging
 import re
+import unicodedata
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
