@@ -55,7 +55,7 @@ class Person:
 
     @property
     def tag(self) -> str:
-        """Nombre visible real, en negrita."""
+        """Nombre visible real (con el formato de BOLD_OPEN/BOLD_CLOSE)."""
         return f"{BOLD_OPEN}{clean_name(self.name)}{BOLD_CLOSE}"
 
 
@@ -166,7 +166,7 @@ def make_person(uid: Any, name: Any, fallback_name: Any = None) -> Optional[Pers
     return Person(uid=norm, name=nm)
 
 
-ddef person_from_user(user: Any) -> Optional[Person]:
+def person_from_user(user: Any) -> Optional[Person]:
     """Para objetos de autores o de eventos `interaction` (`{uid, nickname}`)."""
     if not isinstance(user, dict):
         return None
@@ -269,7 +269,7 @@ async def resolve(
     if isinstance(entries, list) and entries:
         found: dict[str, Person] = {}
         invalid = False
-               content = msg.get("content") if isinstance(msg.get("content"), str) else ""
+        content = msg.get("content") if isinstance(msg.get("content"), str) else ""
         for entry in entries:
             person = _person_from_mention(entry, content if len(entries) == 1 else "")
             if person is None:
