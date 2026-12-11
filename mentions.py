@@ -269,8 +269,9 @@ async def resolve(
     if isinstance(entries, list) and entries:
         found: dict[str, Person] = {}
         invalid = False
+               content = msg.get("content") if isinstance(msg.get("content"), str) else ""
         for entry in entries:
-            person = _person_from_mention(entry)
+            person = _person_from_mention(entry, content if len(entries) == 1 else "")
             if person is None:
                 invalid = True
             else:
