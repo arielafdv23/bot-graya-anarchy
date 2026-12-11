@@ -448,7 +448,7 @@ INTERACTIONS = {
         "aliases": ["cuddle", "acurrucar"],
         "texts": [
             "{author} se acurruca junto a {target}.",
-            "{author} se queda abrazado a {target}.",
+            "{author} se queda abrazad@ a {target}.",
         ],
     },
     "bite": {
