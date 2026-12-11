@@ -23,10 +23,16 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
 
-# Formato del nombre en negrita. Si la app de Anarchy no renderiza "**", cambia
-# estos dos valores (por ejemplo a "[B]" y "[/B]").
-BOLD_OPEN = "**"
-BOLD_CLOSE = "**"
+log = logging.getLogger("graya.mentions")
+
+# Formato del nombre. Vacío = texto plano (lo más seguro para la API).
+# Si quieres negrita y la app la soporta, usa "[B]" y "[/B]".
+BOLD_OPEN = ""
+BOLD_CLOSE = ""
+
+# False = se eliminan emojis/símbolos fuera del plano básico (U+10000+), que
+# algunas APIs rechazan. Ponlo en True si compruebas que Anarchy los acepta.
+ALLOW_EMOJI = False
 
 # Estados de la resolución
 OK = "ok"                  # destinatario identificado sin dudas
