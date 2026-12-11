@@ -140,6 +140,16 @@ DANCE = {
     "accept": ["{a} y {r} bailan juntos."],
     "reject": "{r} rechazó bailar con {a}.",
 }
+HELP_TEXT = (
+    "Comandos de Graya (prefijo !)\n\n"
+    "Con otra persona (menciónala o responde a su mensaje; ella debe aceptar):\n"
+    "!hug, !kiss, !cuddle, !pat, !handhold, !feed, !cheeks, !tickle, !bite, !spank, !kick\n\n"
+    "Solo tú:\n"
+    "!wag, !happy\n\n"
+    "Solo o con otra persona:\n"
+    "!cry, !pout, !blush, !dance\n\n"
+    "También puedes escribir Graya para saludarme."
+)
 
 # Mensajes de apoyo
 MSG_NO_TARGET = "{a}, menciona a alguien o responde a su mensaje para usar {cmd}."
@@ -148,7 +158,7 @@ MSG_INVALID = "{a}, no pude identificar a esa persona. Intenta mencionarla de nu
 MSG_SELF = "{a}, no puedes hacer eso contigo mismo."
 MSG_BOT = "{a}, ¡qué lindo detalle! Pero yo solo soy un bot; mejor inténtalo con una persona 💜"
 
-COMMANDS = set(INTERACTIVE) | set(HYBRID_PLAIN) | {"dance", "wag", "happy"}
+COMMANDS = set(INTERACTIVE) | set(HYBRID_PLAIN) | {"dance", "wag", "happy", "help", "ayuda"}
 COMMAND_RE = re.compile(r"^\s*" + re.escape(PREFIX) + r"([^\W\d_]+)", re.UNICODE)
 NAME_RE = re.compile(r"(?<!\w)@?gr+a+y+a+(?!\w)", re.IGNORECASE | re.UNICODE)
 
@@ -360,6 +370,9 @@ async def ask_with_buttons(thread_id: str, kind: str, spec: dict, a: Person, r: 
 async def run_command(thread_id: str, cmd: str, res: mentions.Resolution) -> None:
     a = res.author
     assert a is not None
+    if cmd in ("help", "ayuda"):
+        await client.send(thread_id, HELP_TEXT)
+        return
 
     # B) Individuales: ignoran menciones y replies
     if cmd == "wag":
@@ -431,7 +444,7 @@ async def on_message(ev: dict) -> None:
 
     res = await mentions.resolve(
         ev, client.get_message, bot=client.bot,
-        need_recipient=(cmd is not None and cmd not in ("wag", "happy")),
+                need_recipient=(cmd is not None and cmd not in ("wag", "happy", "help", "ayuda")),
     )
     if res.author is None or is_bot(res.author):
         return
