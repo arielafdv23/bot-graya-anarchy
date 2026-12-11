@@ -252,9 +252,13 @@ class AnarchyClient:
         except Exception:
             log.exception("No se pudo consultar /me")
 
-    async def send(self, thread_id: str, content: str, *, buttons: Optional[list] = None,
+       async def send(self, thread_id: str, content: str, *, buttons: Optional[list] = None,
                    reply_to: Optional[str] = None) -> Optional[dict]:
-        body: dict[str, Any] = {"content": content[:2000]}
+        content = mentions.strip_unprintable(content, keep_newlines=True)[:2000].strip()
+        if not content:
+            log.warning("Mensaje vacío tras limpiar caracteres; no se envía.")
+            return None
+        body: dict[str, Any] = {"content": content}
         if buttons:
             body["buttons"] = buttons
         if reply_to:
@@ -265,7 +269,11 @@ class AnarchyClient:
         )
         data = self._json(resp)
         if resp.status_code >= 400:
-            log.warning("No se pudo enviar (%s): %s", resp.status_code, data.get("anarchy:error"))
+            log.warning(
+                "No se pudo enviar (HTTP %s) error=%s message=%s field=%s content=%r",
+                resp.status_code, data.get("anarchy:error"), data.get("anarchy:message"),
+                data.get("anarchy:field"), content,
+            )
             return None
         return data.get("message")
 
