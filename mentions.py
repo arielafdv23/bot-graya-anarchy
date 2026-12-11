@@ -73,11 +73,51 @@ FetchMessage = Callable[[str, str], Awaitable[Optional[dict]]]
 # --------------------------------------------------------------------------- #
 # Utilidades
 # --------------------------------------------------------------------------- #
-def clean_name(name: Any) -> str:
-    """Limpia un nombre para insertarlo dentro de negritas."""
-    if not isinstance(name, str):
+_INVISIBLE_CODEPOINTS = {
+    0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180E, 0x2800,
+    0x3164, 0xFFA0, 0xFFFC, 0xFFFD,
+}
+
+
+def strip_unprintable(text: Any, *, keep_newlines: bool = False) -> str:
+    """
+    Quita caracteres de control, invisibles y símbolos raros que la API de
+    Anarchy puede rechazar. Normaliza con NFKC (los nicknames "decorados" con
+    letras matemáticas o de ancho completo pasan a letras normales).
+    """
+    if not isinstance(text, str):
         return ""
-    name = name.replace("*", "").replace("\r", " ").replace("\n", " ")
+    text = unicodedata.normalize("NFKC", text)
+    out = []
+    for ch in text:
+        if ch == "\n":
+            out.append("\n" if keep_newlines else " ")
+            continue
+        if ch in "\r\t":
+            out.append(" ")
+            continue
+        cp = ord(ch)
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") or cp in _INVISIBLE_CODEPOINTS:
+            continue
+        if cat == "Zs":
+            out.append(" ")
+            continue
+        if not ALLOW_EMOJI and (cp > 0xFFFF or 0xFE00 <= cp <= 0xFE0F):
+            continue
+        out.append(ch)
+    result = "".join(out)
+    result = re.sub(r"[ ]{2,}", " ", result)
+    if keep_newlines:
+        result = re.sub(r" ?\n ?", "\n", result)
+        result = re.sub(r"\n{3,}", "\n\n", result)
+    return result.strip()
+
+
+def clean_name(name: Any) -> str:
+    """Limpia un nombre visible para insertarlo en un mensaje."""
+    name = strip_unprintable(name)
+    name = re.sub(r"[*\[\]]", "", name)  # evita choques con negritas/etiquetas
     name = re.sub(r"\s+", " ", name).strip()
     return name[:64]
 
@@ -107,8 +147,12 @@ def remember(uid: Any, name: Any) -> None:
         _NAME_CACHE.popitem(last=False)
 
 
-def make_person(uid: Any, name: Any) -> Optional[Person]:
-    """Construye una Person validando el UID. Sin nombre real -> None."""
+def make_person(uid: Any, name: Any, fallback_name: Any = None) -> Optional[Person]:
+    """
+    Construye una Person validando el UID. Orden para el nombre:
+    1) el que trae el evento, 2) caché por UID exacto, 3) fallback (no se cachea).
+    Sin nombre real -> None.
+    """
     norm = normalize_uid(uid)
     if not norm:
         return None
@@ -116,46 +160,79 @@ def make_person(uid: Any, name: Any) -> Optional[Person]:
     if nm:
         remember(norm, nm)
     else:
-        nm = _NAME_CACHE.get(norm, "")
+        nm = _NAME_CACHE.get(norm, "") or clean_name(fallback_name)
     if not nm:
         return None
     return Person(uid=norm, name=nm)
 
 
-def person_from_user(user: Any) -> Optional[Person]:
-    """Para objetos `{uid, nickname}` de autores o de eventos `interaction`."""
+ddef person_from_user(user: Any) -> Optional[Person]:
+    """Para objetos de autores o de eventos `interaction` (`{uid, nickname}`)."""
     if not isinstance(user, dict):
         return None
-    return make_person(user.get("uid"), user.get("nickname"))
+    return _person_from_mention(user)
 
 
-def _first(source: Any, keys: tuple) -> Any:
+_UID_KEYS = ("uid", "userId", "user_id", "id")
+_NAME_KEYS = ("nickname", "nick", "name", "displayName", "display_name",
+              "username", "userName", "label", "text", "mention")
+_NESTED_KEYS = ("user", "userProfile", "profile", "account", "member", "author")
+
+
+def _first(source: Any, keys: tuple) -> Optional[str]:
+    """Primer valor de texto no vacío entre las claves dadas."""
     if not isinstance(source, dict):
         return None
     for key in keys:
         value = source.get(key)
-        if value:
+        if isinstance(value, str) and value.strip():
             return value
     return None
 
 
-def _person_from_mention(entry: Any) -> Optional[Person]:
-    """
-    Interpreta una entrada de `message.mentions`. Anarchy no documenta el
-    formato exacto, así que se aceptan las variantes razonables:
-    {"uid", "nickname"}, {"userId", "name"}, {"user": {...}} o un UID suelto.
-    """
+def _extract_uid_name(entry: Any) -> tuple:
+    """Saca (uid, nombre) de una entrada, aunque venga anidada o sea solo un UID."""
     if isinstance(entry, str):
-        return make_person(entry, None)
+        return entry, None
     if not isinstance(entry, dict):
+        return None, None
+    layers = [entry] + [entry[k] for k in _NESTED_KEYS if isinstance(entry.get(k), dict)]
+    uid = name = None
+    for layer in layers:
+        uid = uid or _first(layer, _UID_KEYS)
+        name = name or _first(layer, _NAME_KEYS)
+    if isinstance(name, str):
+        name = name.strip().lstrip("@")
+    return uid, name
+
+
+def _name_from_text(content: Any) -> str:
+    """
+    ÚLTIMO recurso, solo para mostrar el nombre: si el texto tiene un único "@",
+    toma las (máx. 2) palabras que le siguen. La identidad sigue siendo el UID.
+    """
+    if not isinstance(content, str) or content.count("@") != 1:
+        return ""
+    rest = content.split("@", 1)[1].split("\n", 1)[0]
+    return clean_name(" ".join(rest.split()[:2]))[:32]
+
+
+def _person_from_mention(entry: Any, content: Any = "") -> Optional[Person]:
+    """
+    Interpreta una entrada de `message.mentions` (formato no documentado: se
+    aceptan `{uid, nickname}`, `{user: {...}}`, otras claves comunes o un UID
+    suelto). Si trae un UID válido pero sin nombre, usa la caché por UID y, en
+    último caso, el texto del mensaje. Si no hay forma, devuelve None.
+    """
+    uid, name = _extract_uid_name(entry)
+    norm = normalize_uid(uid)
+    if norm is None:
+        log.warning("Mención sin UID válido; entrada cruda: %r", entry)
         return None
-    inner = entry.get("user") if isinstance(entry.get("user"), dict) else None
-    uid = _first(inner, ("uid", "userId", "id")) or _first(entry, ("uid", "userId", "id"))
-    name = (
-        _first(inner, ("nickname", "name", "displayName", "username"))
-        or _first(entry, ("nickname", "name", "displayName", "username"))
-    )
-    return make_person(uid, name)
+    person = make_person(norm, name, fallback_name=_name_from_text(content) if content else None)
+    if person is None:
+        log.warning("Mención con UID %s sin nombre visible; entrada cruda: %r", norm, entry)
+    return person
 
 
 def _reply_id(msg: dict) -> Optional[str]:
