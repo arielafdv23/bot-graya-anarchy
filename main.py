@@ -55,110 +55,180 @@ log = logging.getLogger("graya")
 # --------------------------------------------------------------------------- #
 # Textos
 # --------------------------------------------------------------------------- #
-# Frases al escribir el nombre del bot ({a} = autor).
+
+# --------------------------------------------------------------------------- #
+# Textos
+# --------------------------------------------------------------------------- #
+
 GREETINGS = [
-    "¡Hola, {a}! Qué alegría verte por aquí 💜",
-    "¡Presente! Gracias por llamarme, {a} 🐾",
-    "Hey {a}, ¡Graya te manda un abrazo virtual! 🌟",
+    "¡Hola, {a}! Qué alegría verte por aquí ",
+    "¡Presente! Gracias por llamarme, {a} ",
+    "Hey {a}, ¡Graya te manda un abrazo virtual! ",
 ]
 
 # Comandos con destinatario: botones Aceptar/Rechazar.
-# {a} = quien ejecuta, {r} = destinatario.
+# {a} = autor, {r} = destinatario.
 INTERACTIVE: dict[str, dict] = {
-    "kiss": {
-        "ask": "{r}, {a} quiere darte un beso. ¿Aceptas?",
-        "accept": ["{a} le da un beso a {r}.", "{a} besa a {r} con mucha ternura."],
-        "reject": "{r} rechazó el beso de {a}.",
+    "hug": {
+        "ask": "{r}, {a} quiere darte un abrazo, ¿aceptas?",
+        "accept": [
+            "{r} abraza a {a} de vuelta.",
+            "{a} y {r} se dan un fuerte abrazo.",
+        ],
+        "reject": "{r} esquiva el abrazo de {a}.",
     },
-    "spank": {
-        "ask": "{r}, {a} quiere darte una nalgada. ¿Aceptas?",
-        "accept": ["{a} le da una nalgada a {r}.", "{a} le da una palmada juguetona a {r}."],
-        "reject": "{r} rechazó la nalgada de {a}.",
+    "kiss": {
+        "ask": "{r}, {a} quiere darte un beso, ¿aceptas?",
+        "accept": [
+            "{r} se besa de vuelta con {a}.",
+            "{a} y {r} se dan un dulce beso.",
+        ],
+        "reject": "{r} aparta la cara y rechaza el beso de {a}.",
     },
     "cuddle": {
-        "ask": "{r}, {a} quiere acurrucarse contigo. ¿Aceptas?",
-        "accept": ["{a} se acurruca con {r}.", "{a} y {r} se acurrucan juntitos."],
-        "reject": "{r} no quiso acurrucarse con {a}.",
-    },
-    "bite": {
-        "ask": "{r}, {a} quiere morderte. ¿Aceptas?",
-        "accept": ["{a} muerde a {r}.", "{a} le da una mordidita a {r}."],
-        "reject": "{r} se escapó de la mordida de {a}.",
-    },
-    "cheeks": {
-        "ask": "{r}, {a} quiere apretarte las mejillas. ¿Aceptas?",
-        "accept": ["{a} le aprieta las mejillas a {r}.", "{a} le estira las mejillas a {r}."],
-        "reject": "{r} protegió sus mejillas de {a}.",
-    },
-    "feed": {
-        "ask": "{r}, {a} quiere darte de comer. ¿Aceptas?",
-        "accept": ["{a} le da de comer a {r}.", "{a} alimenta a {r} con mucho cariño."],
-        "reject": "{r} no quiso que {a} le diera de comer.",
-    },
-    "handhold": {
-        "ask": "{r}, {a} quiere tomarte de la mano. ¿Aceptas?",
-        "accept": ["{a} toma de la mano a {r}.", "{a} y {r} caminan de la mano."],
-        "reject": "{r} no quiso tomarse de la mano con {a}.",
-    },
-    "hug": {
-        "ask": "{r}, {a} quiere darte un abrazo. ¿Aceptas?",
-        "accept": ["{a} abraza a {r}.", "{a} le da un abrazo bien fuerte a {r}."],
-        "reject": "{r} rechazó el abrazo de {a}.",
-    },
-    "kick": {
-        "ask": "{r}, {a} quiere darte una patada. ¿Aceptas?",
-        "accept": ["{a} le da una patada a {r}.", "{a} patea a {r} sin piedad."],
-        "reject": "{r} esquivó la patada de {a}.",
+        "ask": "{r}, {a} quiere acurrucarse contigo, ¿aceptas?",
+        "accept": [
+            "{a} se recuesta junto a {r}.",
+            "{r} se acurruca junto a {a}.",
+        ],
+        "reject": "{r} prefiere mantener su espacio y no se acurruca con {a}.",
     },
     "pat": {
-        "ask": "{r}, {a} quiere acariciarte la cabeza. ¿Aceptas?",
-        "accept": ["{a} le acaricia la cabeza a {r}.", "{a} le da palmaditas a {r}."],
-        "reject": "{r} rechazó las caricias de {a}.",
+        "ask": "{r}, {a} quiere acariciar tu cabeza, ¿aceptas?",
+        "accept": [
+            "{a} acaricia suavemente la cabeza de {r}.",
+            "{r} deja que lo acaricien y acaricia a {a} de vuelta.",
+        ],
+        "reject": "{r} aparta la cabeza para que {a} no lo toque.",
+    },
+    "handhold": {
+        "ask": "{r}, {a} quiere tomar tu mano, ¿aceptas?",
+        "accept": [
+            "{a} agarra la mano de {r}.",
+            "{r} entrelaza sus dedos y toma la mano de {a} también.",
+        ],
+        "reject": "{r} esconde sus manos para no tomar la de {a}.",
+    },
+    "feed": {
+        "ask": "{r}, {a} quiere darte de comer, ¿aceptas?",
+        "accept": [
+            "{a} comparte su comida con {r}.",
+            "{r} acepta el bocado y alimenta a {a} de vuelta.",
+        ],
+        "reject": "{r} cierra la boca y rechaza la comida de {a}.",
+    },
+    "cheeks": {
+        "ask": "{r}, {a} quiere pellizcar tus mejillas, ¿aceptas?",
+        "accept": [
+            "{a} juega con las mejillas de {r}.",
+            "{r} deja que {a} le pellizque las mejillas y hace lo mismo de vuelta.",
+        ],
+        "reject": "{r} se cubre la cara para que {a} no le toque las mejillas.",
     },
     "tickle": {
-        "ask": "{r}, {a} quiere hacerte cosquillas. ¿Aceptas?",
-        "accept": ["{a} le hace cosquillas a {r}.", "{a} ataca a {r} con cosquillas."],
-        "reject": "{r} no quiso cosquillas de {a}.",
+        "ask": "{r}, {a} quiere hacerte cosquillas, ¿aceptas?",
+        "accept": [
+            "{a} le hace cosquillas a {r} hasta hacerlo reír.",
+            "{r} aguanta la risa y le hace cosquillas a {a} de vuelta.",
+        ],
+        "reject": "{r} escapa rápidamente antes de que {a} le haga cosquillas.",
+    },
+    "bite": {
+        "ask": "{r}, {a} quiere darte un mordisco, ¿aceptas?",
+        "accept": [
+            "{a} le da un mordisco a {r}.",
+            "{r} se deja morder y muerde de vuelta a {a}.",
+        ],
+        "reject": "{r} se aleja rápido para no ser mordido por {a}.",
+    },
+    "spank": {
+        "ask": "{r}, {a} quiere darte una nalgada, ¿aceptas?",
+        "accept": [
+            "{a} le da una nalgada a {r}.",
+            "{r} recibe la nalgada de {a} sin quejarse.",
+        ],
+        "reject": "{r} le da un golpe en la cabeza a {a} por sinvergüenza.",
+    },
+    "kick": {
+        "ask": "{r}, {a} intenta darte una patada, ¿te dejas?",
+        "accept": [
+            "{a} le da una patada a {r}.",
+            "{r} recibe de lleno la patada de {a}.",
+        ],
+        "reject": "{r} esquiva el ataque y patea a {a} de vuelta.",
+    },
+    "angry": {
+        "ask": "{r}, {a} está furioso contigo, ¿cómo reaccionas?",
+        "accept": [
+            "{a} está furioso con {r}.",
+            "{a} le muestra todo su enojo a {r}.",
+        ],
+        "reject": "{r} ignora por completo la rabieta de {a}.",
     },
 }
 
-# Comandos individuales (ignoran menciones y replies).
-WAG = "{a} está moviendo la cola felizmente."
-HAPPY = ["{a} está muy feliz.", "{a} salta de alegría."]
-
-# Híbridos sin botones: (respuesta sola, respuesta con destinatario).
-HYBRID_PLAIN: dict[str, tuple[str, str]] = {
-    "cry": ("{a} está llorando.", "{a} está llorando por culpa de {r}."),
-    "pout": ("{a} está haciendo pucheros.", "{a} le hace pucheros a {r}."),
-    "blush": ("{a} se sonroja.", "{a} se sonroja por {r}."),
+# Respuestas cuando se usa un comando sin mencionar a nadie.
+# Las listas permiten elegir una frase al azar.
+SOLO: dict[str, Any] = {
+    "hug": "{a} abraza una almohada.",
+    "cuddle": [
+        "{a} se acurruca con una almohada.",
+        "{a} se acurruca con el bot.",
+    ],
+    "pat": "{a} se acaricia a sí mismo.",
+    "feed": "El bot alimenta a {a}.",
+    "cheeks": "El bot pellizca las mejillas de {a}.",
+    "tickle": "El bot le hace cosquillas a {a}.",
+    "bite": "El bot muerde a {a}.",
+    "spank": "El bot nalguea a {a}.",
+    "blush": "{a} se sonroja.",
+    "dance": "{a} está bailando.",
+    "pout": "{a} hace puchero.",
+    "cry": "{a} está llorando.",
+    "wag": "{a} mueve la cola.",
+    "happy": "{a} está feliz.",
+    "sad": "{a} está triste.",
+    "angry": "{a} se enoja.",
 }
 
-# Híbrido con botones.
-DANCE = {
-    "solo": "{a} está bailando.",
-    "ask": "{r}, {a} te invita a bailar. ¿Aceptas?",
-    "accept": ["{a} y {r} bailan juntos."],
-    "reject": "{r} rechazó bailar con {a}.",
+# Respuestas cuando el autor se menciona a sí mismo.
+SELF_MESSAGES: dict[str, str] = {
+    "hug": "{a}, no puedes abrazarte a ti mismo, busca a alguien más.",
+    "kiss": "{a}, no puedes besarte a ti mismo, busca a alguien más.",
+    "cuddle": "{a}, no puedes acurrucarte contigo mismo, busca a alguien más.",
+    "pat": "{a} se acaricia a sí mismo.",
+    "handhold": "{a}, no puedes tomarte de la mano a ti mismo, menciona a alguien más.",
+    "feed": "{a}, no puedes alimentarte a ti mismo, busca a alguien más.",
+    "cheeks": "{a}, no te pellizques las mejillas tú mismo, busca a alguien más.",
+    "tickle": "{a}, es imposible hacerse cosquillas a uno mismo, busca a alguien más.",
+    "bite": "{a}, no te muerdas a ti mismo, ¿por qué harías eso? Busca a alguien más.",
+    "spank": "{a}, eso sería raro...",
+    "kick": "{a}, no puedes darte una patada a ti mismo, busca a alguien más.",
+    "angry": "{a}, no puedes enojarte contigo mismo, busca a alguien más.",
 }
+
+# Comandos individuales: ignoran menciones y respuestas a mensajes.
+INDIVIDUAL = {"blush", "dance", "pout", "cry", "wag", "happy", "sad"}
+
 HELP_TEXT = (
     "Comandos de Graya (prefijo !)\n\n"
     "Con otra persona (menciónala o responde a su mensaje; ella debe aceptar):\n"
-    "!hug, !kiss, !cuddle, !pat, !handhold, !feed, !cheeks, !tickle, !bite, !spank, !kick\n\n"
+    "!hug, !kiss, !cuddle, !pat, !handhold, !feed, !cheeks, !tickle, "
+    "!bite, !spank, !kick, !angry\n\n"
+    "Con o sin otra persona:\n"
+    "!hug, !cuddle, !pat, !feed, !cheeks, !tickle, !bite, !spank\n\n"
     "Solo tú:\n"
-    "!wag, !happy\n\n"
-    "Solo o con otra persona:\n"
-    "!cry, !pout, !blush, !dance\n\n"
+    "!blush, !dance, !pout, !cry, !wag, !happy, !sad\n\n"
     "También puedes escribir Graya para saludarme."
 )
 
-# Mensajes de apoyo
 MSG_NO_TARGET = "{a}, menciona a alguien o responde a su mensaje para usar {cmd}."
 MSG_AMBIGUOUS = "{a}, no pude saber con certeza a quién te refieres. Menciona a una sola persona o responde a su mensaje."
 MSG_INVALID = "{a}, no pude identificar a esa persona. Intenta mencionarla de nuevo o responde a su mensaje."
-MSG_SELF = "{a}, no puedes hacer eso contigo mismo."
 MSG_BOT = "{a}, ¡qué lindo detalle! Pero yo solo soy un bot; mejor inténtalo con una persona 💜"
 
-COMMANDS = set(INTERACTIVE) | set(HYBRID_PLAIN) | {"dance", "wag", "happy", "help", "ayuda"}
+COMMANDS = set(INTERACTIVE) | INDIVIDUAL | {"help", "ayuda"}
+
 COMMAND_RE = re.compile(r"^\s*" + re.escape(PREFIX) + r"([^\W\d_]+)", re.UNICODE)
 NAME_RE = re.compile(r"(?<!\w)@?gr+a+y+a+(?!\w)", re.IGNORECASE | re.UNICODE)
 
@@ -166,7 +236,6 @@ BUTTONS = [
     {"id": "accept", "label": "Aceptar"},
     {"id": "reject", "label": "Rechazar"},
 ]
-
 
 # --------------------------------------------------------------------------- #
 # Verificación del webhook
