@@ -318,6 +318,13 @@ def _person_from_mention(entry: Any, content: Any = "") -> Optional[Person]:
     hay nombre usable, usa la caché, el texto del mensaje o un respaldo por UID.
     """
     uid, name = _extract_uid_name(entry)
+    log.warning(
+        "DEBUG mention | entry=%r | uid=%r | name_raw=%r | name_clean=%r | "
+        "cache=%r | content=%r | text_name=%r",
+        entry, uid, name, clean_name(name),
+        _NAME_CACHE.get(str(uid), ""), content,
+        _name_from_text(content, uid) if content else "",
+    )
     # Algunos payloads pueden entregar el UID numérico directamente; la
     # normalización lo convierte a string sin perder el soporte de dicts planos.
     norm = normalize_uid(uid)
