@@ -432,57 +432,62 @@ async def ask_with_buttons(thread_id: str, kind: str, spec: dict, a: Person, r: 
         PENDING[str(sent["messageId"])] = Pending(kind, thread_id, a, r, time.time())
 
 
+
 async def run_command(thread_id: str, cmd: str, res: mentions.Resolution) -> None:
     a = res.author
     assert a is not None
+
     if cmd in ("help", "ayuda"):
         await client.send(thread_id, HELP_TEXT)
         return
 
-    # B) Individuales: ignoran menciones y replies
-    if cmd == "wag":
-        await client.send(thread_id, WAG.format(a=a.tag))
-        return
-    if cmd == "happy":
-        await client.send(thread_id, random.choice(HAPPY).format(a=a.tag))
+    # Comandos individuales: no necesitan destinatario.
+    if cmd in INDIVIDUAL:
+        template = SOLO[cmd]
+        if isinstance(template, list):
+            template = random.choice(template)
+        await client.send(thread_id, template.format(a=a.tag))
         return
 
     recipient = res.recipient
 
-    # C) Híbridos: solos o con destinatario
-    if cmd in HYBRID_PLAIN or cmd == "dance":
-        if res.status in (mentions.AMBIGUOUS, mentions.INVALID):
-            await client.send(thread_id, unresolved_text(cmd, res))
-            return
-        if recipient is not None and recipient.uid == a.uid:
-            recipient = None  # mencionarse a sí mismo = usarlo solo
-        if cmd == "dance":
-            if recipient is None:
-                await client.send(thread_id, DANCE["solo"].format(a=a.tag))
-            elif is_bot(recipient):
-                await client.send(thread_id, MSG_BOT.format(a=a.tag))
-            else:
-                await ask_with_buttons(thread_id, "dance", DANCE, a, recipient)
-            return
-        solo, duo = HYBRID_PLAIN[cmd]
-        if recipient is None:
-            await client.send(thread_id, solo.format(a=a.tag))
-        else:
-            await client.send(thread_id, duo.format(a=a.tag, r=recipient.tag))
-        return
-
-    # A) Con destinatario obligatorio
-    if res.status != mentions.OK or recipient is None:
+    # Si no se pudo resolver una mención por ambigüedad o error,
+    # no debemos tratarla como si el comando se hubiera usado solo.
+    if res.status in (mentions.AMBIGUOUS, mentions.INVALID):
         await client.send(thread_id, unresolved_text(cmd, res))
         return
-    if recipient.uid == a.uid:
-        await client.send(thread_id, MSG_SELF.format(a=a.tag))
+
+    # Comando usado sin mencionar a nadie.
+    if recipient is None:
+        if cmd in SOLO:
+            template = SOLO[cmd]
+            if isinstance(template, list):
+                template = random.choice(template)
+            await client.send(thread_id, template.format(a=a.tag))
+        else:
+            await client.send(
+                thread_id,
+                MSG_NO_TARGET.format(a=a.tag, cmd=f"{PREFIX}{cmd}")
+            )
         return
+
+    # El autor se mencionó a sí mismo.
+    if recipient.uid == a.uid:
+        message = SELF_MESSAGES.get(cmd, MSG_SELF)
+        await client.send(thread_id, message.format(a=a.tag))
+        return
+
+    # Evita solicitudes dirigidas al propio bot.
     if is_bot(recipient):
         await client.send(thread_id, MSG_BOT.format(a=a.tag))
         return
-    await ask_with_buttons(thread_id, cmd, INTERACTIVE[cmd], a, recipient)
 
+    # Solicitud interactiva con botones.
+    if res.status != mentions.OK:
+        await client.send(thread_id, unresolved_text(cmd, res))
+        return
+
+    await ask_with_buttons(thread_id, cmd, INTERACTIVE[cmd], a, recipient)
 
 async def on_message(ev: dict) -> None:
     msg = ev.get("message")
@@ -509,7 +514,11 @@ async def on_message(ev: dict) -> None:
 
     res = await mentions.resolve(
         ev, client.get_message, bot=client.bot,
-                need_recipient=(cmd is not None and cmd not in ("wag", "happy", "help", "ayuda")),
+                need_recipient=(
+    cmd is not None
+    and cmd not in INDIVIDUAL
+    and cmd not in ("help", "ayuda")
+),
     )
     if res.author is None or is_bot(res.author):
         return
