@@ -49,7 +49,6 @@ MAX_BODY_BYTES = 1_000_000       # límite de la API: 1 MB
 SIGNATURE_TOLERANCE = 300        # segundos (5 min, como exige Anarchy)
 DEDUP_TTL = 15 * 60              # segundos
 PENDING_TTL = 15 * 60            # tiempo que los botones esperan respuesta
-GREET_COOLDOWN = 5.0             # segundos entre saludos por chat
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("graya")
@@ -57,12 +56,6 @@ log = logging.getLogger("graya")
 # --------------------------------------------------------------------------- #
 # Textos
 # --------------------------------------------------------------------------- #
-
-GREETINGS = [
-    "¡Hola, {a}! Qué alegría verte por aquí ",
-    "¡Presente! Gracias por llamarme, {a} ",
-    "Hey {a}, ¡Graya te manda un abrazo virtual! ",
-]
 
 # Comandos con destinatario: botones Aceptar/Rechazar.
 # {a} = autor, {r} = destinatario.
@@ -249,7 +242,6 @@ MSG_BOT = "{a}, ¡qué lindo detalle! Pero yo solo soy un bot; mejor inténtalo 
 COMMANDS = set(INTERACTIVE) | INDIVIDUAL | {"help", "ayuda"}
 
 COMMAND_RE = re.compile(r"^\s*" + re.escape(PREFIX) + r"([^\W\d_]+)", re.UNICODE)
-NAME_RE = re.compile(r"(?<!\w)@?gr+a+y+a+(?!\w)", re.IGNORECASE | re.UNICODE)
 
 BUTTONS = [
     {"id": "accept", "label": "Aceptar"},
@@ -410,7 +402,6 @@ class Pending:
 
 PENDING: dict[str, Pending] = {}   # messageId del mensaje con botones -> solicitud
 SEEN: dict[str, float] = {}        # eventId -> timestamp (deduplicación)
-LAST_GREET: dict[str, float] = {}  # threadId -> último saludo
 TASKS: set[asyncio.Task] = set()
 
 
@@ -422,14 +413,102 @@ def purge_state() -> None:
         PENDING.pop(key, None)
     while len(PENDING) > 2000:
         PENDING.pop(next(iter(PENDING)), None)
-    while len(LAST_GREET) > 2000:
-        LAST_GREET.pop(next(iter(LAST_GREET)), None)
 
 
 def is_bot(person: Person) -> bool:
     return client.bot is not None and person.uid == client.bot.uid
 
 
+def is_graya_mentioned(msg: dict) -> bool:
+    """Comprueba mentions de Anarchy usando el UID real del bot."""
+    if client.bot is None:
+        return False
+
+    entries = msg.get("mentions")
+    if not isinstance(entries, list):
+        return False
+
+    for entry in entries:
+        uid, _ = mentions._extract_uid_name(entry)
+        if mentions.normalize_uid(uid) == client.bot.uid:
+            return True
+
+    return False
+
+
+async def is_reply_to_graya(ev: dict) -> bool:
+    """Detecta replies al bot usando metadatos o el mensaje citado."""
+    if client.bot is None:
+        return False
+
+    msg = ev.get("message")
+    if not isinstance(msg, dict):
+        return False
+
+    # Reply inline con autor disponible.
+    for key in ("replyMessage", "replyAuthor"):
+        data = msg.get(key)
+
+        if isinstance(data, dict):
+            author = data.get("author") if isinstance(data.get("author"), dict) else data
+            person = mentions.person_from_user(author)
+
+            if person and person.uid == client.bot.uid:
+                return True
+
+    # Reply identificado mediante ID.
+    reply_id = mentions._reply_id(msg)
+    if not reply_id:
+        return False
+
+    try:
+        quoted = await client.get_message(
+            str(ev.get("threadId") or ""),
+            reply_id,
+        )
+    except Exception:
+        quoted = None
+
+    if not isinstance(quoted, dict):
+        return False
+
+    if quoted.get("own") is True:
+        return True
+
+    person = mentions.person_from_user(quoted.get("author"))
+    return person is not None and person.uid == client.bot.uid
+
+
+async def handle_graya_ai(ev: dict, msg: dict) -> bool:
+    """Procesa una llamada a Graya. True si la IA respondió."""
+    content = str(msg.get("content") or "").strip()
+
+    direct_call = identity.extract_call(content)
+    tagged = is_graya_mentioned(msg)
+    replied = await is_reply_to_graya(ev)
+
+    if not (tagged or replied or direct_call is not None):
+        return False
+
+    # Si fue una mención o reply, conserva el texto original.
+    # Si fue llamada por nombre, elimina el vocativo.
+    prompt = direct_call if direct_call is not None else content
+
+    if not prompt.strip():
+        prompt = "Hola, Graya."
+
+    author = mentions.person_from_user(msg.get("author"))
+    if author is None:
+        return False
+
+    thread_id = str(ev.get("threadId") or "")
+    session_key = f"{thread_id}:{author.uid}"
+
+    answer = await ai.ask(prompt, session_key=session_key)
+    await client.send(thread_id, answer)
+
+    return True
+  
 # --------------------------------------------------------------------------- #
 # Lógica de comandos
 # --------------------------------------------------------------------------- #
@@ -526,10 +605,14 @@ async def on_message(ev: dict) -> None:
     if cmd is not None:
         if cmd not in COMMANDS:
             return
-    elif NAME_RE.search(content):
-        greet = True
     else:
-        mentions.person_from_user(msg.get("author"))  # solo cachea el nombre
+        # Cachear el nombre del autor aunque no esté llamando al bot.
+        mentions.person_from_user(msg.get("author"))
+
+        if client.bot is None:
+          await client.refresh_bot()
+
+        await handle_graya_ai(ev, msg)
         return
 
     if client.bot is None:
@@ -545,18 +628,6 @@ async def on_message(ev: dict) -> None:
     )
     if res.author is None or is_bot(res.author):
         return
-
-    if greet:
-        now = time.time()
-        if now - LAST_GREET.get(thread_id, 0.0) < GREET_COOLDOWN:
-            return
-        LAST_GREET[thread_id] = now
-        purge_state()
-        await client.send(thread_id, random.choice(GREETINGS).format(a=res.author.tag))
-        return
-
-    assert cmd is not None
-    await run_command(thread_id, cmd, res)
 
 
 async def on_interaction(ev: dict) -> None:
@@ -610,6 +681,7 @@ async def lifespan(_: FastAPI):
     log.info("Graya lista.")
     yield
     await client.close()
+    await ai.close()
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
