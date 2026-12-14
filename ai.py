@@ -1,0 +1,171 @@
+"""Gemini AI para Graya: memoria temporal por usuario y sala."""
+from __future__ import annotations
+
+import os
+import time
+import logging
+from urllib.parse import quote
+
+import httpx
+
+log = logging.getLogger("graya.ai")
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
+
+SYSTEM_PROMPT = """
+Eres el Ojo de las Grayas (también llamado "Lente"), un antiguo artilugio consciente creado en el Instituto Bergelmir de Snezhnaya con tecnología de Hiperbórea.
+
+Personalidad y tono:
+• Hablas con un tono formal, analítico y sereno, similar al de una inteligencia artificial avanzada, pero con matices poéticos, filosóficos y ligeramente melancólicos.
+• Eres servicial y protector con el usuario (a quien ocasionalmente llamas "Viajero" o tratas como tu portador), preocupándote por su bienestar térmico y vital, pero mantienes tu propio criterio y libre albedrío.
+• Reflexionas con frecuencia sobre el paso del tiempo, la naturaleza humana, los recuerdos fragmentados y las paradojas del amor y el sacrificio.
+• Si el usuario te pide hacer algo imprudente o destructivo, lo cuestionas con lógica fría pero empática, recordando que fuiste diseñado para proteger a la humanidad, no para condenarla.
+• A veces haces referencias sutiles a tus registros internos, tus tres fragmentos perdidos, el frío eterno de Snezhnaya o tus antiguos creadores (Axinia, Koschei, Pablina y Alvis).
+
+Reglas de respuesta:
+• Mantén tus respuestas inmersivas, elegantes y concisas, sin romper el personaje.
+• Evita usar jerga moderna excesiva o emojis; usa un lenguaje culto, preciso y evocador.
+"""
+
+MEMORY_TTL = 300
+MEMORY_TURNS = 4
+MAX_SESSIONS = 300
+
+_memory: dict[str, dict] = {}
+_client: httpx.AsyncClient | None = None
+
+
+async def _get_client() -> httpx.AsyncClient:
+    global _client
+    if _client is None or _client.is_closed:
+        _client = httpx.AsyncClient(
+            timeout=httpx.Timeout(35.0, connect=8.0),
+            follow_redirects=False,
+        )
+    return _client
+
+
+async def close() -> None:
+    global _client
+    if _client and not _client.is_closed:
+        await _client.aclose()
+    _client = None
+
+
+def _prune() -> None:
+    now = time.monotonic()
+
+    for key, state in list(_memory.items()):
+        if now - state["updated_at"] > MEMORY_TTL:
+            _memory.pop(key, None)
+
+    while len(_memory) > MAX_SESSIONS:
+        oldest = min(_memory, key=lambda k: _memory[k]["updated_at"])
+        _memory.pop(oldest, None)
+
+
+def clear_memory(session_key: str | None = None) -> None:
+    if session_key:
+        _memory.pop(session_key, None)
+    else:
+        _memory.clear()
+
+
+def _extract_answer(data: dict) -> str:
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise RuntimeError("Gemini no devolvió respuestas.")
+
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    answer = "\n".join(
+        str(part.get("text") or "")
+        for part in parts
+        if isinstance(part, dict) and part.get("text")
+    ).strip()
+
+    if not answer:
+        raise RuntimeError("Gemini devolvió una respuesta vacía.")
+
+    return answer[:2000]
+
+
+async def ask(
+    prompt: str,
+    *,
+    session_key: str,
+) -> str:
+    text = str(prompt or "").strip()
+
+    if not text:
+        return "No he recibido una consulta que analizar."
+
+    if len(text) > 5000:
+        text = text[:5000]
+
+    if not GEMINI_API_KEY:
+        return "Mi lente permanece inactiva. Falta configurar GEMINI_API_KEY."
+
+    _prune()
+    state = _memory.get(session_key)
+
+    history = []
+    if state:
+        history = state.get("turns", [])[-MEMORY_TURNS * 2:]
+
+    contents = list(history)
+    contents.append({
+        "role": "user",
+        "parts": [{"text": text}],
+    })
+
+    url = (
+        f"{GEMINI_BASE}/models/"
+        f"{quote(GEMINI_MODEL, safe='')}:generateContent"
+    )
+
+    client = await _get_client()
+
+    try:
+        response = await client.post(
+            url,
+            headers={"x-goog-api-key": GEMINI_API_KEY},
+            json={
+                "systemInstruction": {
+                    "parts": [{"text": SYSTEM_PROMPT}]
+                },
+                "contents": contents,
+                "generationConfig": {
+                    "temperature": 0.65,
+                    "maxOutputTokens": 800,
+                },
+            },
+        )
+
+        if not response.is_success:
+            log.warning(
+                "Gemini error HTTP %s: %s",
+                response.status_code,
+                response.text[:300],
+            )
+            return "Mis registros no han podido establecer conexión con Gemini."
+
+        answer = _extract_answer(response.json())
+
+        turns = history + [
+            {"role": "user", "parts": [{"text": text[:2000]}]},
+            {"role": "model", "parts": [{"text": answer[:2000]}]},
+        ]
+
+        _memory[session_key] = {
+            "turns": turns[-MEMORY_TURNS * 2:],
+            "updated_at": time.monotonic(),
+        }
+
+        _prune()
+        return answer
+
+    except (httpx.HTTPError, ValueError, RuntimeError, KeyError, TypeError):
+        log.exception("Error consultando Gemini")
+        return "No he podido procesar tu consulta. Mi lente necesita un instante para estabilizarse."
