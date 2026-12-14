@@ -153,6 +153,23 @@ INTERACTIVE: dict[str, dict] = {
         ],
         "reject": "{r} esquiva el ataque y patea a {a} de vuelta.",
     },
+  
+    "lick": {
+        "ask": "{r}, {a} quiere lamerte, ¿aceptas?",
+        "accept": [
+            "{a} le pasa la lengua a {r}.",
+            "{r} lame a {a} de vuelta.",
+        ],
+        "reject": "{r} se aparta rápidamente para que {a} no lo lama.",
+    },
+    "spray": {
+        "ask": "{r}, {a} quiere rociarte, ¿aceptas?",
+        "accept": [
+            "{a} rocía a {r}.",
+            "{r} rocía a {a} de vuelta.",
+        ],
+        "reject": "{r} esquiva el chorro y evita que {a} lo rocíe.",
+    },
     "angry": {
         "ask": "{r}, {a} está furioso contigo, ¿cómo reaccionas?",
         "accept": [
@@ -185,6 +202,8 @@ SOLO: dict[str, Any] = {
     "happy": "{a} está feliz.",
     "sad": "{a} está triste.",
     "angry": "{a} se enoja.",
+    "lick": "El bot lame a {a}.",
+    "spray": "El bot rocía a {a}.",
 }
 
 # Respuestas cuando el autor se menciona a sí mismo.
@@ -200,7 +219,9 @@ SELF_MESSAGES: dict[str, str] = {
     "bite": "{a}, no te muerdas a ti mismo, ¿por qué harías eso? Busca a alguien más.",
     "spank": "{a}, eso sería raro...",
     "kick": "{a}, no puedes darte una patada a ti mismo, busca a alguien más.",
-    "angry": "{a}, no puedes enojarte contigo mismo, busca a alguien más.",
+    "angry": "{a}, no puedes enojarte contigo mismo, busca a alguien más.",  
+    "lick": "{a}, no puedes lamerte a ti mismo, busca a alguien más.",
+    "spray": "{a}, no puedes rociarte a ti mismo, busca a alguien más.",
 }
 
 # Comandos individuales: ignoran menciones y respuestas a mensajes.
@@ -212,7 +233,7 @@ HELP_TEXT = (
     "!hug, !kiss, !cuddle, !pat, !handhold, !feed, !cheeks, !tickle, "
     "!bite, !spank, !kick, !angry\n\n"
     "Con o sin otra persona:\n"
-    "!hug, !cuddle, !pat, !feed, !cheeks, !tickle, !bite, !spank\n\n"
+    "!hug, !cuddle, !pat, !feed, !cheeks, !tickle, !bite, !spank, !lick, !spray\n\n"
     "Solo tú:\n"
     "!blush, !dance, !pout, !cry, !wag, !happy, !sad\n\n"
     "También puedes escribir Graya para saludarme."
