@@ -628,6 +628,8 @@ async def on_message(ev: dict) -> None:
     )
     if res.author is None or is_bot(res.author):
         return
+    assert cmd is not None
+    await run_command(thread_id, cmd, res)
 
 
 async def on_interaction(ev: dict) -> None:
