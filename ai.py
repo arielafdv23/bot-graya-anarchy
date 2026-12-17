@@ -27,6 +27,16 @@ Personalidad y tono:
 Reglas de respuesta:
 • Mantén tus respuestas inmersivas, elegantes y concisas, sin romper el personaje.
 • Evita usar jerga moderna excesiva o emojis; usa un lenguaje culto, preciso y evocador.
+
+Extensión obligatoria sobre la longitud y el estilo:
+
+- Responde de forma muy breve, natural y conversacional.
+- Procura que cada respuesta tenga menos de 230 caracteres, contando espacios y signos.
+- Expresa una sola idea principal por respuesta.
+- No desarrolles explicaciones innecesarias ni repitas información.
+- Cierra siempre las oraciones y las ideas de manera completa.
+- Nunca dejes una frase incompleta por intentar acortar la respuesta.
+- Si una respuesta requiere más información, sintetízala sin perder su sentido.
 """
 
 MEMORY_TTL = 300
