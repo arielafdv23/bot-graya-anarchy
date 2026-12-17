@@ -38,6 +38,47 @@ import identity
 import ai
 
 # --------------------------------------------------------------------------- #
+# Filtro de longitud de mensajes
+# --------------------------------------------------------------------------- #
+def split_ai_response(response: str, limit: int = 250) -> list[str]:
+    """
+    Divide una respuesta larga procurando no separar
+    oraciones ni palabras.
+    """
+    response = response.strip()
+
+    if len(response) <= limit:
+        return [response]
+
+    # Buscar primero el último cierre de oración disponible.
+    cut = -1
+
+    for match in re.finditer(r'[.!?…](?:["\')\]]*)\s+', response[:limit]):
+        cut = match.end()
+
+    # Si no hay un punto adecuado, buscar el último espacio.
+    if cut == -1:
+        cut = response.rfind(" ", 0, limit)
+
+    # Caso excepcional: texto sin espacios.
+    if cut <= 0:
+        cut = limit
+
+    first = response[:cut].strip()
+    second = response[cut:].strip()
+
+    return [part for part in (first, second) if part]
+
+async def send_ai_response(thread_id: str, response: str):
+    parts = split_ai_response(response, limit=250)
+
+    for index, part in enumerate(parts):
+        if index > 0:
+            await asyncio.sleep(1)
+
+        await client.send(thread_id, part)
+      
+# --------------------------------------------------------------------------- #
 # Configuración
 # --------------------------------------------------------------------------- #
 BOT_TOKEN = os.getenv("ANARCHY_BOT_TOKEN", "").strip()
@@ -504,10 +545,11 @@ async def handle_graya_ai(ev: dict, msg: dict) -> bool:
     thread_id = str(ev.get("threadId") or "")
     session_key = f"{thread_id}:{author.uid}"
 
-    answer = await ai.ask(prompt, session_key=session_key)
-    await client.send(thread_id, answer)
+        answer = await ai.ask(prompt, session_key)
+        if answer:
+            await send_ai_response(thread_id, answer)
 
-    return True
+        return True
   
 # --------------------------------------------------------------------------- #
 # Lógica de comandos
