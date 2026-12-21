@@ -269,7 +269,8 @@ HELP_TEXT = (
   "͝ ︶ ·̩͙⏝ ͝   ୨ ꒰ Descripción: ꒱ ୧   ͝ ⏝ ·̩͙︶ ͝\n"
     "¡Hola! Aquí tienes la guía rápida para interactuar en el chat con el bot.\n\n"
     "── .✦ㅤPrefijo actual: !\n\n"
-    "¿Por qué se usa?: El prefijo ! le indica al bot que el mensaje es una instrucción para él y no una charla normal del chat. Escríbelo siempre pegado al nombre del comando (ejemplo: !hug @usuario)\n\n"
+    "¿Por qué se usa?: El prefijo ! le indica al bot que el mensaje es una instrucción para él y no una charla normal del chat. 
+    Escríbelo siempre pegado al nombre del comando (ejemplo: !hug @usuario)\n\n"
     "𓏲 ๋࣭ ࣪ ˖🌨ㅤ—ㅤ Roleplay  !!\n"
     "Usa estos comandos para expresar emociones o interactuar con otros miembros del servidor.\n\n"
     "── .✦   Expresiones:\n"
