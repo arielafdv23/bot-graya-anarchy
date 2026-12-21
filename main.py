@@ -281,7 +281,8 @@ HELP_TEXT = (
     "﹙!hug﹚ ﹙!cuddle﹚ ﹙!pat﹚ ﹙!feed﹚\n"
     "﹙!cheeks﹚﹙!tickle﹚ ﹙!bite﹚\n"
     "﹙!spank﹚﹙!angry﹚ ﹙!lick﹚\n"
-    "﹙!spray﹚﹙!kiss﹚﹙!handhold﹚ ﹙!kick﹚"
+    "﹙!spray﹚﹙!kiss﹚﹙!handhold﹚\n"
+    "﹙!kick﹚"
 )
 
 MSG_NO_TARGET = "{a}, menciona a alguien o responde a su mensaje para usar {cmd}."
