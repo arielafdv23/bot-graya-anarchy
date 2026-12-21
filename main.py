@@ -265,7 +265,7 @@ INDIVIDUAL = {"blush", "dance", "pout", "cry", "wag", "happy", "sad"}
 
 HELP_TEXT = (
     "❄️  ⏜ ꒰ Lista de Comandos ꒱ \n"
- ㅤ" ──  El Ojo de las Grayas.\n\n"
+ ㅤ "──  El Ojo de las Grayas.\n\n"
   "͝ ︶ ·̩͙⏝ ͝   ୨ ꒰ Descripción: ꒱ ୧   ͝ ⏝ ·̩͙︶ ͝\n"
     "¡Hola! Aquí tienes la guía rápida para interactuar en el chat con el bot.\n\n"
     "── .✦ㅤPrefijo actual: !\n\n"
