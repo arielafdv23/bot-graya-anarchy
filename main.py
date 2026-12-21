@@ -279,8 +279,8 @@ HELP_TEXT = (
     "﹙!sad ﹚\n\n"
     "── .✦ㅤ Interacciones:\n"
     "﹙!hug﹚ ﹙!cuddle﹚ ﹙!pat﹚ ﹙!feed﹚\n"
-    "﹙!cheeks﹚﹙!tickle﹚ ﹙!bite﹚ ﹙!spank﹚\n"
-    "﹙!angry﹚ ﹙!lick﹚﹙!spray﹚﹙!kiss﹚\n"
+    "﹙!cheeks﹚﹙!tickle﹚ ﹙!bite﹚ 
+    "﹙!spank﹚﹙!angry﹚ ﹙!lick﹚﹙!spray﹚﹙!kiss﹚\n"
     "﹙!handhold﹚ ﹙!kick﹚"
 )
 
