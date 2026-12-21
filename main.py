@@ -264,15 +264,21 @@ SELF_MESSAGES: dict[str, str] = {
 INDIVIDUAL = {"blush", "dance", "pout", "cry", "wag", "happy", "sad"}
 
 HELP_TEXT = (
-    "Comandos de Graya (prefijo !)\n\n"
-    "Con otra persona (menciónala o responde a su mensaje; ella debe aceptar):\n"
-    "!hug, !kiss, !cuddle, !pat, !handhold, !feed, !cheeks, !tickle, "
-    "!bite, !spank, !kick, !angry\n\n"
-    "Con o sin otra persona:\n"
-    "!hug, !cuddle, !pat, !feed, !cheeks, !tickle, !bite, !spank, !lick, !spray\n\n"
-    "Solo tú:\n"
-    "!blush, !dance, !pout, !cry, !wag, !happy, !sad\n\n"
-    "También puedes escribir Graya para saludarme."
+    "❄️  ⏜ ꒰ Lista de Comandos ꒱ \n"
+ ㅤ" ──  El Ojo de las Grayas.\n\n"
+  "͝ ︶ ·̩͙⏝ ͝   ୨ ꒰ Descripción: ꒱ ୧   ͝ ⏝ ·̩͙︶ ͝\n"
+    "¡Hola! Aquí tienes la guía rápida para interactuar en el chat con el bot.\n\n"
+    "── .✦ㅤPrefijo actual: !\n\n"
+    "¿Por qué se usa?: El prefijo ! le indica al bot que el mensaje es una instrucción para él y no una charla normal del chat. Escríbelo siempre pegado al nombre del comando (ejemplo: !hug @usuario)\n\n"
+    "𓏲 ๋࣭ ࣪ ˖🌨ㅤ—ㅤ Roleplay  !!\n"
+    "Usa estos comandos para expresar emociones o interactuar con otros miembros del servidor.\n\n"
+    "── .✦   Expresiones:\n"
+    "﹙!blush﹚ ﹙!dance ﹚﹙!pout﹚ ﹙!cry﹚ ﹙!wag﹚\n"
+    "﹙!happy﹚ ﹙!sad ﹚\n\n"
+    "── .✦ㅤ Interacciones:\n"
+    "﹙!hug﹚ ﹙!cuddle﹚ ﹙!pat﹚ ﹙!feed﹚ ﹙!cheeks﹚\n"
+    "﹙!tickle﹚ ﹙!bite﹚ ﹙!spank﹚ ﹙!angry﹚ ﹙!lick﹚\n"
+    "﹙!spray﹚﹙!kiss﹚ ﹙!handhold﹚ ﹙!kick﹚"
 )
 
 MSG_NO_TARGET = "{a}, menciona a alguien o responde a su mensaje para usar {cmd}."
