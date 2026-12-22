@@ -555,11 +555,13 @@ async def handle_graya_ai(ev: dict, msg: dict) -> bool:
     thread_id = str(ev.get("threadId") or "")
     session_key = f"{thread_id}:{author.uid}"
 
-    answer = await ai.ask(prompt,session_key=session_key)
-    if answer:
-        await send_ai_response(thread_id,answer)
+    answer = await ai.ask(prompt, session_key=session_key)
 
-    return True
+if answer:
+    if len(answer) > 250:
+        answer = await ai.shorten(answer)
+
+    await client.send(thread_id, answer)
   
 # --------------------------------------------------------------------------- #
 # Lógica de comandos
