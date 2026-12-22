@@ -557,11 +557,11 @@ async def handle_graya_ai(ev: dict, msg: dict) -> bool:
 
     answer = await ai.ask(prompt, session_key=session_key)
 
-if answer:
-    if len(answer) > 250:
-        answer = await ai.shorten(answer)
+    if answer:
+        if len(answer) > 250:
+            answer = await ai.shorten(answer)
 
-    await client.send(thread_id, answer)
+        await client.send(thread_id, answer)
   
 # --------------------------------------------------------------------------- #
 # Lógica de comandos
