@@ -179,3 +179,60 @@ async def ask(
     except (httpx.HTTPError, ValueError, RuntimeError, KeyError, TypeError):
         log.exception("Error consultando Gemini")
         return "No he podido procesar tu consulta. Mi lente necesita un instante para estabilizarse."
+
+async def shorten(answer: str) -> str:
+    """Reduce una respuesta a un máximo de 230 caracteres."""
+
+    answer = answer.strip()
+
+    if len(answer) <= 250:
+        return answer
+
+    prompt = (
+        "Reescribe la siguiente respuesta en MENOS de 230 caracteres. "
+        "Conserva su significado, personalidad y tono. "
+        "No elimines la idea principal. "
+        "Escribe una respuesta natural, completa y bien cerrada. "
+        "Devuelve únicamente la respuesta resumida.\n\n"
+        f"Respuesta original:\n{answer}"
+    )
+
+    url = (
+        f"{GEMINI_BASE}/models/"
+        f"{quote(GEMINI_MODEL, safe='')}:generateContent"
+    )
+
+    payload = {
+        "systemInstruction": {
+            "parts": [{"text": SYSTEM_PROMPT}]
+        },
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{"text": prompt}]
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.3,
+            "maxOutputTokens": 150
+        }
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=45) as http:
+            response = await http.post(
+                url,
+                headers={"x-goog-api-key": GEMINI_API_KEY},
+                json=payload
+            )
+
+            response.raise_for_status()
+            result = _extract_answer(response.json())
+
+        if result and len(result.strip()) <= 250:
+            return result.strip()
+
+        return "Mis pensamientos requieren un instante más de claridad, Viajero."
+
+    except Exception:
+        return "Disculpa, Viajero. No he podido formular una respuesta adecuada."
