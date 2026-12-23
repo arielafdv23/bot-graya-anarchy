@@ -17,7 +17,7 @@ GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
 # Groq: proveedor de respaldo
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GROQ_MODEL = "llama-3.3-70b-versatile"
+GROQ_MODEL = "openai/gpt-oss-120b"
 GROQ_BASE = "https://api.groq.com/openai/v1/chat/completions"
 
 SYSTEM_PROMPT = """
